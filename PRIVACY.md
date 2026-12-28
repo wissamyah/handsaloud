@@ -16,8 +16,8 @@ Handsaloud has no server, account, analytics or crash reporting.
 | Your voice | Stays on the Mac if the language supports it. Otherwise Apple's speech servers | While listening. In a conversation that is until you say "go to sleep", and what is said nearby can reach the model as text |
 | Spoken replies, as text | OpenRouter and the voice provider you chose. With the Mac voice, nowhere | While speaking |
 
-Handsaloud's own windows and the contents of password fields read from the
-accessibility tree are left out. Anything else visible on that display can be in a
+Handsaloud's own windows, the password managers it knows and the contents of password
+fields read from the accessibility tree are left out. Anything else visible on that display can be in a
 screenshot, so close what you do not want to share.
 
 Requests ask OpenRouter to use only providers that do not collect data for

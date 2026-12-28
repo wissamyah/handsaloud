@@ -11,6 +11,7 @@ These are the ones people change first:
 | Setting | Default | Meaning |
 |---|---|---|
 | `HANDSALOUD_MODEL` | `openai/gpt-6.1-terra` | Any OpenRouter model with images and tools |
+| `HANDSALOUD_QUICK_MODEL` | empty | A small, fast model that begins each task and hands over when it gets hard |
 | `HANDSALOUD_PRIORITY` | `false` | Faster replies, for about twice the price |
 | `HANDSALOUD_MODE` | `act` | `act`, `step` or `guide` |
 | `HANDSALOUD_MAX_COST_PER_TASK` | `0.50` | Dollars. The task stops there. |
@@ -25,6 +26,6 @@ These are the ones people change first:
 | `HANDSALOUD_MEMORY` | `true` | Remember preferences, people and usual apps |
 | `HANDSALOUD_TOOLS` | `false` | Let other AI tools on this Mac ask for things |
 | `HANDSALOUD_VOICE` | `cloud` | `cloud` (natural), `system` (Mac voice) or `off` |
-| `HANDSALOUD_SLEEP_PLACE` | `floating` | `floating`, or `notch` to rest beside the camera of a MacBook |
+| `HANDSALOUD_SLEEP_PLACE` | `floating` | `floating`, or `notch` to rest beside the camera of a MacBook, and stay there while you talk when subtitles are off |
 | `HANDSALOUD_SUBTITLES` | `true` | Show what it says beside the orb |
 | `HANDSALOUD_LOCALE` | your Mac's | The language you speak |

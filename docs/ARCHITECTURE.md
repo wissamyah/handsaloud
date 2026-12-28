@@ -25,11 +25,14 @@ Three targets, each depending only on the ones above it.
 
 **The conversation only grows.** `Agent.messages` is append-only within a task.
 Editing earlier messages breaks prompt caching, and some models reject it.
-A new task starts clean, with a short text recap.
+A new task starts clean, with a short text recap. The one exception is the change from the
+quick model to the main one, which drops the reasoning that only its author can read.
 
 **The gate judges the real control.** `LiveTarget` comes from the system right
 before an action. Never pass the model's own description to `SafetyGate`. After a
 question, the target is read again, and the approval is void if it changed.
+The keyboard is judged where it really is, which can be a panel such as Spotlight, and
+Return is judged by the button it would press.
 
 **Screen text is untrusted.** It is stripped of line breaks and markup in
 `ScreenState.clean` and wrapped in `<screen>`, so a web page cannot pretend to
@@ -47,7 +50,11 @@ touches a position, and the orb moves aside. Click-through windows are listed in
 functions for that reason. Keep it that way.
 
 **One task touches the screen at a time.** The early look and a stopped task may still be
-ending, so `AppModel.run` waits for both before the next one sets its limits.
+ending, so `AppModel.run` waits for both before the next one sets its limits. After three
+seconds it leaves them behind and starts again with a new `MacDesktop`.
+
+**Never wait for macOS without a limit.** Screen capture and opening apps can hang, for example
+after sleep, and do not react to being cancelled. Call them through `limited`.
 
 ## Where a task may work
 
@@ -55,7 +62,8 @@ ending, so `AppModel.run` waits for both before the next one sets its limits.
 when a task starts. `MacDesktop.begin` binds reading and pictures to it, and `SafetyGate`
 checks every control against it again. In the background, `AccessibilityReader` presses
 controls and types through Accessibility, and `InputController` sends keys to that process
-only. What cannot be done that way throws, so the model hears about it.
+only. What cannot be done that way throws, so the model hears about it. When you want to see
+something, the model calls `come_forward`, which asks you first. Showing the desktop needs neither.
 
 ## The live view
 
@@ -103,11 +111,14 @@ Reduce Motion there are no strikes. The orb pauses when it is not visible.
 
 `OrbPanelController.settle` decides. The orb is awake while there is work, speech,
 a question or typing, and sleeps a few seconds after the last words. Asleep, it
-draws at 15 frames a second.
+draws at 24 frames a second, and at 30 while it listens in the notch.
 
 With `HANDSALOUD_SLEEP_PLACE=notch` it rests beside the camera instead. The notch has
 no pixels, so `NotchHome` draws a black wing that continues its outline, in a window
 of its own under the orb. Without a notch, `rest` falls back to the floating place.
+In the notch it also listens, works and speaks, in the colours of that state. It leaves
+only when `OrbTiming.staysInNotch` says there is something to show: subtitles, typing,
+a question or a lesson, and for a new problem.
 
 ## Waiting for its name
 
@@ -121,6 +132,21 @@ like, so `NameLesson` collects those spellings from a few calls and `WakePhrase`
 matches them too. Everyday words are refused. Lessons listen through the same
 `WakeGate`, so what is learned is what will be heard. macOS runs one on-device recognition at a time, so test recordings one by one.
 
+## Keeping the microphone
+
+`OpenMicrophone` holds the engine, and `SpeechInput` the recognition, so listening can start and
+stop while the microphone stays open. `MicrophoneChoice` says which one: the ordinary one while
+it waits for its name, and the one without its own voice for a whole conversation. Changing
+between the two costs half a second or more, in which nobody is heard, so it happens before the
+first reply and not after every one. After 90 seconds of silence the ordinary one returns,
+because the filter also changes how other sound plays.
+
+macOS stops an audio engine when a device changes, also about 90 ms after the echo
+cancellation is taken down. `OpenMicrophone` watches for that from before the engine starts,
+and `SpeechInput` opens a new one while it waits as well as while it listens, with
+the words it already has. A watchdog catches losses that are not announced. If six tries
+fail, `AppModel` keeps trying, every 30 seconds in the end. Look for "The microphone changed" in the log.
+
 ## Conversation
 
 After a reply `AppModel` calls `SpeechInput.standBy` with `isOpen`, which takes any
@@ -131,12 +157,21 @@ ends a conversation, except locking the Mac.
 
 While it speaks, `standBy` also gets the words that are being said. macOS removes most of the
 echo, and `EchoFilter` compares what is left with those words. Only words that are clearly
-somebody else's get through, and never as a yes to a question.
+somebody else's get through, and never as a yes to a question. After a goodbye this ends, so
+only the name wakes it.
 
 ## Speed
 
-Requests ask OpenRouter for the provider with the lowest latency. Every step
-writes its durations to the log, without any content:
+Most of the time goes to the model, about three quarters of every step. So requests ask
+OpenRouter for the provider with the lowest latency, the model and the voice share one
+connection that stays open, and the screen is read while you are still talking.
+
+With `HANDSALOUD_QUICK_MODEL` a small model begins. `Agent.switchModel` moves the task to the
+main model after two mistakes, three equal steps, eight steps, a provider error or when the
+small one calls `hand_over`. It never moves back, so the prompt cache is lost once at most.
+
+`TurnTiming` decides how long a pause ends your turn: shorter after a complete command, longer
+after words such as "and" or "to". Every step writes its durations to the log, without any content:
 
 `/usr/bin/log show --last 10m --predicate 'subsystem == "Handsaloud"'`
 
@@ -157,7 +192,7 @@ stock controls.
 | Command | Use |
 |---|---|
 | `make test` | All logic, with a scripted model and a pretend desktop |
-| `make check` | Capture, private mode, live view, schedules and the tool connection, with a practice window |
+| `make check` | Capture, private mode, live view, schedules, the tool connection and the place of the orb, with a practice window |
 | `make dmg` | The download, for both kinds of Mac |
 | `make render` | Every state and window, as images in `build/images` |
 | `make mock` | A local stand-in for OpenRouter, free of charge |

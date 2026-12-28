@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.3.0
+
+Conversations without waiting, fewer freezes, and stricter safety rules.
+
+### Conversation
+
+- One microphone stays open for a whole conversation, with its own voice filtered out, so you can speak as soon as it has finished, or before
+- It answers sooner after you stop talking, and waits longer when your sentence is not finished
+- After "go to sleep" only its name wakes it. Before, any words could
+- Answering its question starts a conversation, so the next request needs no name
+- Speaking during a watch ends the watch, instead of waiting for it
+- With the notch chosen and subtitles off, the orb stays there while you talk and it works, and comes out only to show you something
+
+### Doing things
+
+- "Show me my desktop" and "bring back my windows" work at once, also in the background
+- In the background it asks to come forward when you want to see something, instead of saying that it cannot
+- Quick start: a small, fast model can begin each task and hand over when it gets hard. Off by default
+- One connection for the model and the voice, and a dropped one is replaced without a word
+
+### Reliability
+
+- It no longer goes deaf after a reply, when macOS changes the microphone in that moment
+- A microphone that is gone for longer is found again, without a restart
+- A request that gets stuck in macOS no longer blocks the ones after it, and Stop works at once
+- A model that stays silent is asked once more and then given up on
+- Speakers that vanish and a voice that does not answer no longer leave it "speaking" without a sound
+- Changing a setting can no longer cost you the others when the file is damaged or the disk is full
+- The orb draws less while it waits in the notch, and the speakers are let go after a reply
+
+### Safety
+
+- Known password managers are never read or photographed. Before, they were only never used
+- It asks before pressing a button in a terminal, and before typing in the terminal of a code editor
+- It asks before deleting from a list, and before pressing Return when the highlighted button is a risky one
+- It asks before entering very long or unusual addresses in a browser, as it already did before opening them
+- Web apps in the Dock and more messengers ask before sending
+- Keys are judged by where they really go, also in panels such as Spotlight
+- An approval to send is void if the draft changed while the question was open
+- An "okay" said in the room does not approve what another program or a schedule asks for
+- The release workflow shows its signing secrets to one step only
+
 ## 0.2.0
 
 - Works in the background inside one app, while you keep the mouse and the front app

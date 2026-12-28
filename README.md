@@ -79,12 +79,13 @@ To keep the key and settings in the source folder instead, use `make setup`, pas
 - "What does this error mean?"
 - "Reply to Dana that I'm running ten minutes late." It asks before it sends.
 - "Show me how to share this window." It points and explains, and clicks nothing.
+- "Show me my desktop." Later: "Bring back my windows."
 - "Rename these files in the background." You keep the mouse.
 - "Every weekday at nine, open my calendar and tell me what's on."
 - "Remember that Dana is my dentist."
 - "Let me teach you a task called weekly report." Later: "Do weekly report."
 
-Short commands such as "scroll down", "undo" or "open Safari" run at once,
+Short commands such as "scroll down", "undo", "show me my desktop" or "open Safari" run at once,
 without calling a model.
 
 ## Using it
@@ -92,7 +93,8 @@ without calling a model.
 The orb sleeps, small and dim, at the top of your screen. Wake it and it glides to
 the middle, does the work, then goes back to sleep. Drag it while it sleeps to
 give it another resting place, or let it sleep in the notch of a MacBook:
-Settings, Orb.
+Settings, Orb. In the notch it stays there while you talk and it works, if
+subtitles are off. It comes out only to show you something, such as a question.
 
 | To | Do this |
 |---|---|
@@ -100,7 +102,7 @@ Settings, Orb.
 | Give it another name | Type any name in Settings, Voice, choose "Teach it", then say the name four times. |
 | Wake it and talk | Press Control-Option-Space, or click the orb. It stops when you pause. |
 | Push to talk | Hold Control-Option-Space and let go when you finish. |
-| Keep talking | Just speak after a reply. It listens until you say "go to sleep", and ignores talk between other people. |
+| Keep talking | Just speak after a reply, without waiting. It listens until you say "go to sleep", and ignores talk between other people. |
 | Interrupt it | Say "stop", or just say what you want, while it speaks. |
 | Change your mind | Say its name and what you want while it works. |
 | Stop | Press Escape twice, say "stop", or move the mouse while it is clicking. |
@@ -137,6 +139,9 @@ and your Mac is awake and unlocked. Risky steps still wait for your yes.
 while it works and sends the model the moments that changed, so it notices things that come and go.
 OpenRouter has no live video session, so the model gets pictures and not a film.
 
+**Quick start.** Off unless you choose it in Settings, Model. A small, fast model begins each task
+and hands over to your main model when it gets hard.
+
 **Other AI tools.** Turn on "Allow other AI tools" in Settings, Tools, and a program such as Claude
 Code can ask Handsaloud to do something on screen:
 
@@ -156,8 +161,9 @@ in the instructions to the model.
 
 - It asks before sending, posting, paying, deleting, signing or confirming. It
   reads the real label under the pointer, not what the model says is there.
-- It always asks before typing in a terminal, and shows the exact text.
-- It refuses password fields, card numbers and password managers.
+- It always asks before typing or pressing a button in a terminal, and shows the exact text.
+- It refuses password fields and card numbers, and neither uses nor looks at the password
+  managers it knows.
 - It cannot press its own Allow button, and its own voice cannot say yes.
 - A taught task, a schedule and another program all face the same questions as you do.
 - A web page cannot plant a memory or a schedule. What you did not say yourself needs your yes.
@@ -202,6 +208,8 @@ A screenshot is added when that helps. After each step it looks again.
   and are less accurate.
 - Interrupting by voice needs a language that is recognised on the Mac. In a loud room or with
   loud speakers it can miss you. The shortcut always works.
+- During a conversation macOS filters its voice out of the microphone. That can change how music
+  and other sound plays, until a minute and a half of silence or "go to sleep".
 - Work in the background depends on the app. Games, drawing apps and some web pages need the front.
 - A taught task records clicks and typing, not drags. Password fields, terminals and text that
   looks like a key are left out, but do not count on it for secrets typed elsewhere.

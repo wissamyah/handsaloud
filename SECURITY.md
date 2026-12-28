@@ -30,6 +30,7 @@ Good reports include any way to make Handsaloud:
 | A page plants a memory or a schedule | What you did not say yourself needs your yes. A schedule always does |
 | Another program misuses the connection | Off by default. A socket only your user account can open, no network port. Each request is shown and needs a yes, with a limit and a pause after a no. It gets no memory and no pictures |
 | Its own voice answers a question | The echo is removed, the words are compared, and a yes counts only after the question has ended |
+| Passwords are seen | Known password managers are not used, read or photographed, and password fields are left out |
 | Private mode leaks | Limited twice: in what is read and in what may be used. Shortcuts that belong to macOS, such as Spotlight, are refused. If the app cannot be found, nothing is read |
 | A task runs away | Step and spending limits, and three ways to stop |
 
