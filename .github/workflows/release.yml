@@ -12,12 +12,8 @@ jobs:
     permissions:
       contents: write
     env:
-      # Optional. With all of them the download is notarized by Apple.
-      CERTIFICATE: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
-      CERTIFICATE_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
-      NOTARY_KEY: ${{ secrets.NOTARY_KEY_P8 }}
-      NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
-      NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER_ID }}
+      # Only whether they are there. Tests and build scripts never see the secrets themselves.
+      HAS_CERTIFICATE: ${{ secrets.DEVELOPER_ID_P12_BASE64 != '' && secrets.NOTARY_KEY_P8 != '' }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -26,7 +22,14 @@ jobs:
         run: test "$GITHUB_REF_NAME" = "v$(plutil -extract CFBundleShortVersionString raw Resources/Info.plist)"
       - run: swift test
       - name: Prepare the certificate
-        if: env.CERTIFICATE != '' && env.NOTARY_KEY != ''
+        if: env.HAS_CERTIFICATE == 'true'
+        env:
+          # Optional. With all of them the download is notarized by Apple.
+          CERTIFICATE: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+          NOTARY_KEY: ${{ secrets.NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER_ID }}
         run: |
           keychain="$RUNNER_TEMP/release.keychain-db"
           password="$(openssl rand -base64 24)"
