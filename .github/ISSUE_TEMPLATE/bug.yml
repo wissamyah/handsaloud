@@ -1,0 +1,21 @@
+name: Something went wrong
+description: Handsaloud did the wrong thing, or nothing
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Please remove private information from screenshots, and never paste your API key.
+  - type: textarea
+    id: what
+    attributes: { label: "What did you say, and what happened?" }
+    validations: { required: true }
+  - type: input
+    id: app
+    attributes: { label: "Which app were you in?" }
+  - type: input
+    id: model
+    attributes: { label: "Which model?" }
+  - type: input
+    id: system
+    attributes: { label: "macOS version and Mac model" }
+    validations: { required: true }

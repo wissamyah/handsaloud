@@ -1,0 +1,51 @@
+name: Release
+# Push a tag such as v0.2.0. The result is a draft, so a person looks at it before anyone can download it.
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    permissions:
+      contents: write
+    env:
+      # Optional. With all of them the download is notarized by Apple.
+      CERTIFICATE: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
+      CERTIFICATE_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+      NOTARY_KEY: ${{ secrets.NOTARY_KEY_P8 }}
+      NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+      NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER_ID }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: The tag matches the version
+        run: test "$GITHUB_REF_NAME" = "v$(plutil -extract CFBundleShortVersionString raw Resources/Info.plist)"
+      - run: swift test
+      - name: Prepare the certificate
+        if: env.CERTIFICATE != '' && env.NOTARY_KEY != ''
+        run: |
+          keychain="$RUNNER_TEMP/release.keychain-db"
+          password="$(openssl rand -base64 24)"
+          printf '%s' "$CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          printf '%s' "$NOTARY_KEY" > "$RUNNER_TEMP/notary.p8"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          xcrun notarytool store-credentials release --keychain "$keychain" --key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER"
+          rm "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/notary.p8"
+          identity="$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application/ {print $2; exit}')"
+          test -n "$identity"
+          echo "HANDSALOUD_SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+          echo "HANDSALOUD_NOTARY_PROFILE=release" >> "$GITHUB_ENV"
+      - run: scripts/make-dmg.sh
+      - name: Create a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "Handsaloud ${GITHUB_REF_NAME#v}" --generate-notes build/Handsaloud.dmg build/Handsaloud.dmg.sha256

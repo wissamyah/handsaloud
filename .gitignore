@@ -1,0 +1,14 @@
+# Your key lives here. Never commit it.
+.env
+.env.*
+!.env.example
+
+.build/
+build/
+.swiftpm/
+*.xcodeproj
+DerivedData/
+.DS_Store
+
+# Icon drafts
+design/
