@@ -1,5 +1,6 @@
 import AVFoundation
 import HandsaloudCore
+import os
 import Speech
 
 /// Listens and turns speech into text, on the Mac itself whenever the language allows it.
@@ -22,7 +23,7 @@ import Speech
     public var ignoresName: () -> Bool = { false }
     /// While teaching a name: what one call sounded like.
     public var onCall: (String) -> Void = { _ in }
-    /// The microphone changed while waiting for the name.
+    /// The microphone is gone, and trying again a few times did not bring it back.
     public var onInterruption: () -> Void = {}
     public private(set) var isListening = false
     public private(set) var isStandingBy = false
@@ -36,6 +37,11 @@ import Speech
     public var onStop: () -> Void = {}
     /// These words began while Handsaloud was still speaking.
     public private(set) var wasInterruption = false
+    /// Whether Handsaloud will soon speak and wants to be interrupted. Its own voice is then filtered out
+    /// from the start, so the microphone never has to change between a reply and your answer.
+    public var expectsToSpeak: () -> Bool = { false }
+    /// How long a pause ends the request, given the words so far.
+    public var pause: (String) -> Duration = { _ in TurnTiming.pause }
     /// Somebody started talking while it was open.
     public var onSpeech: () -> Void = {}
     /// The words began with the name, or a button was pressed for them.
@@ -43,7 +49,7 @@ import Speech
     /// Somebody spoke after the name, whether or not it was understood.
     public private(set) var heardVoice = false
 
-    private var engine = AVAudioEngine()
+    private let microphone: OpenMicrophone
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
     private var timer: Task<Void, Never>?
@@ -53,27 +59,47 @@ import Speech
     private var gate: WakeGate?
     private var phrase: WakePhrase?
     private var call: WakePhrase.Call?
-    private var standbyRecognizer: SFSpeechRecognizer?
-    private var observer: NSObjectProtocol?
+    private var activeRecognizer: SFSpeechRecognizer?
+    /// Brings the microphone back after macOS took it away.
+    private var recovery: Task<Void, Never>?
+    private var recoveries = 0
+    /// What was said before the microphone came back. The recogniser starts over, so this stays in front.
+    private var kept = ""
     private var isTeaching = false
     private var spoken: (() -> String)?
     /// What was being said when somebody interrupted, to keep it out of their words.
     private var echo: EchoFilter?
     private var vocabulary: [String] = []
     private var voicedBefore = 0.0
+    /// The end of what Handsaloud said, while words that began over it are still arriving.
+    private var tail: EchoFilter?
 
-    private static let pauseAfterSpeech: Duration = .milliseconds(1_150)
     private static let patience: Duration = .seconds(8)
     /// Recognition runs a little behind, so a voice that is still going gets this much longer.
     private static let longestLag: Duration = .milliseconds(2_500)
+    /// Filtering takes some power and can change how music sounds, so it stops after this much silence.
+    private static let longestIdle: Duration = .seconds(90)
+    private static let mostRecoveries = 6
+    private static let log = Logger(subsystem: "Handsaloud", category: "microphone")
 
-    public init() {}
+    public init() {
+        microphone = OpenMicrophone(meter: meter)
+        microphone.onLoss = { [weak self] in self?.recover() }
+        microphone.onSteady = { [weak self] in self?.settle() }
+    }
 
     /// Names people often say to a computer that a recogniser may not expect.
     public static let commonNames = ["GitHub", "Chrome", "Safari", "YouTube", "Gmail", "Google", "WhatsApp", "LinkedIn", "Instagram", "Facebook", "Netflix", "Spotify", "ChatGPT", "Claude", "Slack", "Notion", "Figma", "Wikipedia"]
 
     /// Whether speech in this language stays on the Mac.
-    public static func isPrivate(locale: String) -> Bool { recognizer(locale)?.supportsOnDeviceRecognition ?? false }
+    public static func isPrivate(locale: String) -> Bool {
+        // Asked all the time, and slow to find out. A language never stops working on this Mac.
+        if onDevice.contains(locale) { return true }
+        guard recognizer(locale)?.supportsOnDeviceRecognition == true else { return false }
+        onDevice.insert(locale)
+        return true
+    }
+    private static var onDevice: Set<String> = []
 
     public static var languages: [(id: String, name: String)] {
         SFSpeechRecognizer.supportedLocales()
@@ -88,38 +114,39 @@ import Speech
 
     /// - Parameter vocabulary: names worth recognising, such as installed apps.
     public func start(locale: String, ending: Ending, vocabulary: [String] = []) throws {
-        cancel()
+        rest()
         guard let recognizer = Self.recognizer(locale), recognizer.isAvailable else {
+            cancel()
             throw DesktopError("Speech recognition is not available for this language right now.")
         }
+        activeRecognizer = recognizer
+        self.vocabulary = vocabulary
+        do { try record(with: recognizer) } catch { cancel(); throw error }
+        self.ending = ending
+        isListening = true
+        isAddressed = true
+        voicedBefore = meter.voicedSeconds
+        wasInterruption = false
+        wait(Self.patience)
+    }
+
+    /// Opens the microphone for a request that has already begun.
+    private func record(with recognizer: SFSpeechRecognizer, isPressed: Bool = true) throws {
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
         request.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
         request.addsPunctuation = true
         request.taskHint = .dictation
         request.contextualStrings = Array(vocabulary.prefix(100))
+        // Runs on the audio thread, so it is created outside the main actor.
+        microphone.feed(Self.receiver(request))
+        try microphone.open(choice(isPressed: isPressed))
+        recognize(request, recognizer)
+    }
 
-        // A fresh engine picks up a microphone that was plugged in since last time.
-        engine = AVAudioEngine()
-        let format = engine.inputNode.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0 else { throw DesktopError("No microphone was found.") }
-        Self.tap(engine.inputNode, format: format, request: request, meter: meter)
-        engine.prepare()
-        do { try engine.start() } catch { throw DesktopError("The microphone could not be started.") }
-
-        session += 1
-        let current = session
-        self.request = request
-        self.ending = ending
-        text = ""
-        isListening = true
-        isAddressed = true
-        voicedBefore = meter.voicedSeconds
-        wasInterruption = false
-        task = Self.recognize(recognizer, request) { [weak self] text, isFinal, failure in
-            Task { @MainActor in self?.receive(text, isFinal: isFinal, failure: failure, session: current) }
-        }
-        wait(Self.patience)
+    private func choice(isPressed: Bool = false) -> OpenMicrophone.Kind {
+        MicrophoneChoice(needsClean: isOverVoice || (!isTeaching && expectsToSpeak()), hearsSpeakers: Microphone.hearsSpeakers, isBluetooth: Microphone.isBluetooth,
+                         isPressed: isPressed, current: microphone.kind).kind
     }
 
     /// Waits for the name. Recognition runs on this Mac only, so this fails for languages that need a server.
@@ -129,45 +156,103 @@ import Speech
     ///   - isOpen: takes anything that is said as a request.
     ///   - spoken: what Handsaloud is saying right now. Anything else that is said interrupts it.
     public func standBy(locale: String, phrase: WakePhrase, vocabulary: [String] = [], isTeaching: Bool = false, isOpen: Bool = false, spoken: (() -> String)? = nil) throws {
-        cancel()
-        wasInterruption = false
-        guard let recognizer = Self.recognizer(locale), recognizer.supportsOnDeviceRecognition else {
-            throw DesktopError("Waking by voice needs a language that this Mac can recognise by itself.")
-        }
-        if let spoken {
-            self.spoken = spoken
+        // Somebody began to talk just before the voice ended. Starting over would lose their first words.
+        if isStandingBy, isOverVoice, isOpen, spoken == nil, !isTeaching, recovery == nil, gate?.isPassing == true {
+            tail = self.spoken.map { EchoFilter(spoken: $0()) }
+            self.spoken = nil
+            self.isOpen = true
+            isOverVoice = false
+            self.phrase = phrase
             self.vocabulary = vocabulary
-            isOverVoice = true
-            let gate = makeGate(recognizer, phrase), current = session
-            // Echo cancellation takes a moment to start, which would freeze the orb on the main thread.
-            Task { [weak self, meter] in
-                let engine = await Self.engine(removesEcho: Microphone.hearsSpeakers, gate: gate, meter: meter)
-                guard let self, self.session == current, self.gate === gate, isStandingBy else { Self.end(engine); return }
-                guard let engine else { cancel(); onInterruption(); return }
-                self.engine = engine
-                watchForChanges()
-            }
+            if !text.isEmpty { checkForName(text) }
             return
         }
-        engine = AVAudioEngine()
-        Microphone.avoidBluetooth(on: engine)
-        let format = engine.inputNode.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0 else { throw DesktopError("No microphone was found.") }
+        rest()
+        wasInterruption = false
+        guard let recognizer = Self.recognizer(locale), recognizer.supportsOnDeviceRecognition else {
+            cancel()
+            throw DesktopError("Waking by voice needs a language that this Mac can recognise by itself.")
+        }
+        activeRecognizer = recognizer
+        self.phrase = phrase
+        self.vocabulary = vocabulary
+        self.spoken = spoken
+        isOverVoice = spoken != nil
         self.isTeaching = isTeaching
         self.isOpen = isOpen
-        self.vocabulary = vocabulary
-        let gate = makeGate(recognizer, phrase)
-        Self.tap(engine.inputNode, format: format, gate: gate, meter: meter)
-        engine.prepare()
         // Without this it would look as if it were waiting, and never be started again.
-        do { try engine.start() } catch { cancel(); throw DesktopError("The microphone could not be started.") }
-        watchForChanges()
+        do { try waitForVoice() } catch { cancel(); throw error }
     }
 
-    private func watchForChanges() {
-        observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { if self?.isStandingBy == true { self?.cancel(); self?.onInterruption() } }
+    private func waitForVoice() throws {
+        guard let activeRecognizer, let phrase else { return }
+        let gate = makeGate(activeRecognizer, phrase)
+        microphone.feed { gate.process($0) }
+        try microphone.open(choice())
+    }
+
+    // MARK: Keeping the microphone
+
+    /// All is well for a while, so the next loss is handled quickly again. Long silences need no filter.
+    private func settle() {
+        recoveries = 0
+        guard microphone.kind == .clean, isStandingBy, !isOverVoice, gate?.isPassing != true, meter.silence > Self.longestIdle, let activeRecognizer, let phrase else { return }
+        let gate = makeGate(activeRecognizer, phrase)
+        microphone.feed { gate.process($0) }
+        do { try microphone.open(Microphone.isBluetooth ? .builtIn : .chosen) } catch { recover() }
+    }
+
+    private func recover() {
+        // Closed already. Whoever listens next opens it again.
+        guard isListening || isStandingBy, recovery == nil else { return }
+        timer?.cancel()
+        microphone.feed(nil)
+        microphone.close()
+        // Results of the old recording must not end the new one.
+        session += 1
+        task?.cancel()
+        task = nil
+        gate = nil
+        tail = nil
+        guard recoveries < Self.mostRecoveries else { giveUp(); return }
+        let pause = Self.pause(beforeRecovery: recoveries)
+        recoveries += 1
+        recovery = Task { [weak self] in
+            try? await Task.sleep(for: pause)
+            guard !Task.isCancelled, let self else { return }
+            recovery = nil
+            reopen()
         }
+    }
+
+    /// Short at first, because somebody may be talking. Devices that keep changing get more time.
+    nonisolated static func pause(beforeRecovery count: Int) -> Duration { .milliseconds(min(150 << min(count, 4), 2_000)) }
+
+    private func reopen() {
+        do {
+            if isListening {
+                guard let activeRecognizer else { return }
+                kept = text
+                call = nil
+                echo = nil
+                isOverVoice = false
+                try record(with: activeRecognizer, isPressed: !expectsToSpeak())
+                text = kept
+                wait(kept.isEmpty ? Self.patience : Self.longestLag)
+            } else { try waitForVoice() }
+            Self.log.notice("The microphone changed and was opened again, try \(self.recoveries, privacy: .public)")
+        } catch {
+            recover()
+        }
+    }
+
+    private func giveUp() {
+        // Whatever was understood so far still counts.
+        if isListening { complete(session: session) } else { cancel(); onInterruption() }
+    }
+
+    nonisolated static func join(_ before: String, _ after: String) -> String {
+        before.isEmpty ? after : after.isEmpty ? before : before + " " + after
     }
 
     private func makeGate(_ recognizer: SFSpeechRecognizer, _ phrase: WakePhrase) -> WakeGate {
@@ -184,19 +269,18 @@ import Speech
             Task { @MainActor in self?.handle(event, recognizer) }
         }
         self.gate = gate
-        self.phrase = phrase
-        standbyRecognizer = recognizer
         isStandingBy = true
         return gate
     }
 
     private func handle(_ event: WakeGate.Event, _ recognizer: SFSpeechRecognizer) {
-        guard isStandingBy else { return }
+        guard isStandingBy, recovery == nil else { return }
         switch event {
         case .opened(let request):
             // The next call came before the last one was finished.
             if isTeaching { reportCall() }
             guard isStandingBy else { return }
+            tail = nil
             recognize(request, recognizer)
         case .closed: break // The last words can still arrive, so the task is left to finish.
         }
@@ -227,8 +311,9 @@ import Speech
         switch filter.judge(heard) {
         case .echo: break
         case .stop:
-            cancel()
+            rest()
             onStop()
+            closeIfUnused()
         case .speech(let words):
             guard allowsInterruption() else { return }
             echo = filter
@@ -239,12 +324,22 @@ import Speech
     }
 
     private func checkForName(_ heard: String) {
+        var heard = heard
+        if let tail {
+            // It began while Handsaloud was still speaking, so its own words may be in front.
+            switch tail.judge(heard) {
+            case .speech(let words): heard = words
+            case .stop: heard = tail.strip(heard)
+            case .echo: if SpokenAnswer(heard) == nil { return }
+            }
+        }
         let named = phrase?.call(in: heard)
         let call = isOpen ? named.flatMap { $0.isAtStart ? $0 : nil } : named
         guard isOpen ? !heard.isEmpty : call != nil, !ignoresName() else { return }
         let words = call?.request ?? heard
         self.call = call
-        if isOverVoice { wasInterruption = true }
+        if isOverVoice || tail != nil { wasInterruption = true }
+        echo = tail ?? echo
         begin(words, isAddressed: call != nil)
     }
 
@@ -252,7 +347,7 @@ import Speech
     private func begin(_ words: String, isAddressed: Bool) {
         self.isAddressed = isAddressed
         let speaksFreely = isOpen || !isAddressed
-        if let fresh = gate?.hold(), let standbyRecognizer { recognize(fresh, standbyRecognizer) }
+        if let fresh = gate?.hold(), let activeRecognizer { recognize(fresh, activeRecognizer) }
         isStandingBy = false
         isListening = true
         voicedBefore = meter.voicedSeconds
@@ -262,7 +357,7 @@ import Speech
         // Whoever answered may have decided otherwise.
         guard isListening else { return }
         if !words.isEmpty { onPartial(words) }
-        wait(words.isEmpty ? Self.patience : Self.pauseAfterSpeech)
+        wait(words.isEmpty ? Self.patience : pause(words))
     }
 
     /// Stops recording and returns what was said.
@@ -270,10 +365,12 @@ import Speech
         guard isListening else { return }
         stopRecording()
         request?.endAudio()
+        guard !text.isEmpty || !kept.isEmpty || meter.voicedSeconds - voicedBefore > 0.2 else { complete(session: session); return }
         // Recognition normally answers at once. Do not hang if it does not.
-        let current = session
+        let current = session, isSudden = ending == .manual
         timer = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(900))
+            // After a pause everything has been understood already. Letting go of a key can be sudden.
+            try? await Task.sleep(for: isSudden ? .milliseconds(900) : .milliseconds(450))
             if !Task.isCancelled { self?.complete(session: current) }
         }
     }
@@ -282,16 +379,26 @@ import Speech
     public func finishAfterPause() {
         guard isListening, ending == .manual else { return }
         ending = .pause
-        wait(text.isEmpty ? Self.patience : Self.pauseAfterSpeech)
+        wait(text.isEmpty ? Self.patience : pause(text))
     }
 
+    /// Stops everything and closes the microphone.
     public func cancel() {
+        rest()
+        microphone.close()
+    }
+
+    /// Forgets what was said and stops listening. The microphone stays open for whatever comes next.
+    public func rest() {
         session += 1
         timer?.cancel()
-        if isListening || isStandingBy { stopRecording() }
+        stopRecording()
         gate = nil
+        tail = nil
         phrase = nil
         call = nil
+        kept = ""
+        recoveries = 0
         isTeaching = false
         isOpen = false
         isOverVoice = false
@@ -302,22 +409,27 @@ import Speech
         request = nil
     }
 
+    private func closeIfUnused() { if !isListening, !isStandingBy { microphone.close() } }
+
     private func receive(_ heard: String?, isFinal: Bool, failure: String?, session: Int) {
         guard session == self.session else { return }
         if isStandingBy {
             if isTeaching {
                 if let heard, !heard.isEmpty { text = heard }
                 if isFinal || failure != nil { reportCall() }
-            } else if let heard { isOverVoice ? checkForInterruption(heard) : checkForName(heard) }
+            } else if let heard {
+                text = heard
+                isOverVoice ? checkForInterruption(heard) : checkForName(heard)
+            }
             return
         }
         // After a pause the recogniser may start over, without the name in front.
         if let heard, let phrase, phrase.call(in: heard)?.isAtStart == true { isAddressed = true }
-        let words = heard.flatMap { Self.words(in: $0, phrase: phrase, call: call, isFinal: isFinal) }.map { echo?.strip($0) ?? $0 }
+        let words = heard.flatMap { Self.words(in: $0, phrase: phrase, call: call, isFinal: isFinal) }.map { Self.join(kept, echo?.strip($0) ?? $0) }
         if let words, words != text {
             text = words
             onPartial(words)
-            if isListening, ending == .pause { wait(words.isEmpty ? Self.patience : Self.pauseAfterSpeech) }
+            if isListening, ending == .pause { wait(words.isEmpty ? Self.patience : pause(words)) }
         }
         if isFinal || failure != nil {
             if let failure, text.isEmpty, isListening { NSLog("Handsaloud: speech recognition ended: %@", failure) }
@@ -342,7 +454,7 @@ import Speech
         timer = Task { [weak self] in
             try? await Task.sleep(for: duration)
             let limit = ContinuousClock.now + Self.longestLag
-            while !Task.isCancelled, let self, meter.silence < Self.pauseAfterSpeech, .now < limit {
+            while !Task.isCancelled, let self, meter.silence < min(duration, TurnTiming.pause), .now < limit {
                 try? await Task.sleep(for: .milliseconds(50))
             }
             if !Task.isCancelled { self?.finish() }
@@ -353,85 +465,20 @@ import Speech
         guard session == self.session else { return }
         let result = text
         heardVoice = meter.voicedSeconds - voicedBefore > 0.5
-        cancel()
+        rest()
         onFinal(result)
+        closeIfUnused()
     }
 
     private func stopRecording() {
         isListening = false
         isStandingBy = false
-        observer.map(NotificationCenter.default.removeObserver)
-        observer = nil
-        if isOverVoice {
-            // Stopping echo cancellation is slow too, and nothing waits for it.
-            Self.end(engine)
-            engine = AVAudioEngine()
-        } else {
-            engine.inputNode.removeTap(onBus: 0)
-            engine.stop()
-        }
+        recovery?.cancel()
+        recovery = nil
+        microphone.feed(nil)
     }
 
-    /// A running microphone without Handsaloud's own voice in it. Nil when no microphone works.
-    private nonisolated static func engine(removesEcho: Bool, gate: WakeGate, meter: SoundMeter) async -> AVAudioEngine? {
-        await withCheckedContinuation { done in
-            audioQueue.async {
-                for processes in removesEcho ? [true, false] : [false] {
-                    let engine = AVAudioEngine()
-                    if processes {
-                        // Not every combination of devices can do it. Comparing the words still works without.
-                        guard (try? engine.inputNode.setVoiceProcessingEnabled(true)) != nil else { continue }
-                        // Other sounds, such as music, stay as they are.
-                        engine.inputNode.voiceProcessingOtherAudioDuckingConfiguration = .init(enableAdvancedDucking: false, duckingLevel: .min)
-                    } else { Microphone.avoidBluetooth(on: engine) }
-                    let format = engine.inputNode.outputFormat(forBus: 0)
-                    guard format.sampleRate > 0, format.channelCount > 0 else { continue }
-                    tap(engine.inputNode, format: format, gate: gate, meter: meter, takesFirstChannel: processes)
-                    engine.prepare()
-                    if (try? engine.start()) != nil { done.resume(returning: engine); return }
-                    engine.inputNode.removeTap(onBus: 0)
-                }
-                done.resume(returning: nil)
-            }
-        }
-    }
-
-    private nonisolated static func end(_ engine: AVAudioEngine?) {
-        guard let engine else { return }
-        audioQueue.async {
-            engine.inputNode.removeTap(onBus: 0)
-            engine.stop()
-        }
-    }
-
-    private nonisolated static let audioQueue = DispatchQueue(label: "app.handsaloud.microphone", qos: .userInitiated)
-
-    // These callbacks run on audio and recognition threads, so they are created outside the main actor.
-    private nonisolated static func tap(_ node: AVAudioInputNode, format: AVAudioFormat, request: SFSpeechAudioBufferRecognitionRequest, meter: SoundMeter) {
-        node.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
-            request.append(buffer)
-            meter.measure(buffer)
-        }
-    }
-
-    private nonisolated static func tap(_ node: AVAudioInputNode, format: AVAudioFormat, gate: WakeGate, meter: SoundMeter, takesFirstChannel: Bool = false) {
-        node.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
-            // Echo cancellation can deliver many channels, of which the first is the clean voice.
-            guard let buffer = takesFirstChannel ? firstChannel(of: buffer) : buffer else { return }
-            gate.process(buffer)
-            meter.measure(buffer)
-        }
-    }
-
-    nonisolated static func firstChannel(of buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
-        guard buffer.format.channelCount > 1 else { return buffer }
-        guard let from = buffer.floatChannelData, let format = AVAudioFormat(standardFormatWithSampleRate: buffer.format.sampleRate, channels: 1),
-              let copy = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: buffer.frameLength), let to = copy.floatChannelData else { return nil }
-        copy.frameLength = buffer.frameLength
-        let step = buffer.stride
-        for index in 0..<Int(buffer.frameLength) { to[0][index] = from[0][index * step] }
-        return copy
-    }
+    private nonisolated static func receiver(_ request: SFSpeechAudioBufferRecognitionRequest) -> OpenMicrophone.Receiver { { request.append($0) } }
 
     private nonisolated static func recognize(
         _ recognizer: SFSpeechRecognizer, _ request: SFSpeechAudioBufferRecognitionRequest,

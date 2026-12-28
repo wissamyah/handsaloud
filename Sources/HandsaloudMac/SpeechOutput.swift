@@ -24,6 +24,12 @@ import HandsaloudCore
     /// The last moment of a voice that was interrupted.
     private var fade: Task<Void, Never>?
     private var waiting = 0
+    /// Lets go of the speakers after a while, so the Mac can rest.
+    private var rest: Task<Void, Never>?
+    /// Listing the installed voices is slow, so the choice for each language is kept.
+    private var chosen: [String: AVSpeechSynthesisVoice] = [:]
+    /// After one failure the rest of a reply comes from the Mac voice, instead of waiting again for every sentence.
+    private var hasNaturalFailed = false
     private var configuration = Configuration()
     /// Everything said since it began to speak, for telling an echo from a person.
     public private(set) var spoken = ""
@@ -34,8 +40,9 @@ import HandsaloudCore
         engine.attach(player)
         engine.connect(player, to: engine.mainMixerNode, format: format)
         // Plugging in headphones stops the engine, and so can the echo cancellation of the microphone.
-        NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { if self?.isSpeaking == true { self?.rebuilds += 1; self?.player.stop() } }
+        // Not on the main queue: the sound system would wait for the main thread, which may be waiting for the sound system.
+        NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
+            Task { @MainActor in if self?.isSpeaking == true { self?.rebuilds += 1; self?.player.stop() } }
         }
     }
 
@@ -49,10 +56,17 @@ import HandsaloudCore
             }
     }
 
-    public func configure(_ configuration: Configuration) { self.configuration = configuration }
+    public func configure(_ configuration: Configuration) {
+        self.configuration = configuration
+        // New voices may have been installed.
+        chosen = [:]
+        hasNaturalFailed = false
+    }
 
     public func say(_ sentence: String) {
         guard configuration.voice != .off, sentence.contains(where: { $0.isLetter || $0.isNumber }) else { return }
+        rest?.cancel()
+        if waiting == 0 { hasNaturalFailed = false }
         if worker == nil { startWorker() }
         waiting += 1
         if !isSpeaking { spoken = "" }
@@ -78,7 +92,17 @@ import HandsaloudCore
         synthesizer = AVSpeechSynthesizer()
         hush()
         meter.clear()
+        restSoon()
         if isSpeaking { isSpeaking = false; onFinish() }
+    }
+
+    private func restSoon() {
+        rest?.cancel()
+        rest = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(8))
+            guard !Task.isCancelled, let self, !self.isSpeaking else { return }
+            self.engine.pause()
+        }
     }
 
     /// Falls silent within a tenth of a second, the way a person does. Stopping dead sounds like a fault.
@@ -105,7 +129,7 @@ import HandsaloudCore
                 await self.speak(line)
                 guard !Task.isCancelled else { return }
                 self.waiting -= 1
-                if self.waiting == 0 { self.fetches = []; self.isSpeaking = false; self.onFinish() }
+                if self.waiting == 0 { self.fetches = []; self.isSpeaking = false; self.restSoon(); self.onFinish() }
             }
         }
     }
@@ -117,15 +141,15 @@ import HandsaloudCore
         let client = OpenRouterClient(configuration: configuration)
         return Task { [weak self, format] in
             _ = await previous?.value
-            guard !Task.isCancelled else { return nil }
+            guard !Task.isCancelled, self?.hasNaturalFailed != true else { return nil }
             do {
-                let audio = try await client.speech(sentence)
+                let audio = try await limited(.seconds(10), or: "It took too long to answer.") { try await client.speech(sentence) }
                 self?.onBilled(sentence.count)
                 guard let buffer = await Self.decode(audio, to: format) else { throw DesktopError("The sound could not be read.") }
                 self?.onProblem(nil)
                 return buffer
             } catch {
-                if !Task.isCancelled { self?.onProblem("The natural voice did not work, so the Mac voice took over. \(error.localizedDescription)") }
+                if !Task.isCancelled { self?.hasNaturalFailed = true; self?.onProblem("The natural voice did not work, so the Mac voice took over. \(error.localizedDescription)") }
                 return nil
             }
         }
@@ -151,7 +175,7 @@ import HandsaloudCore
 
     private func render(_ sentence: String) async -> AVAudioPCMBuffer? {
         let utterance = AVSpeechUtterance(string: sentence)
-        utterance.voice = AVSpeechSynthesisVoice(identifier: configuration.voiceName) ?? Self.voice(for: sentence, locale: configuration.locale)
+        utterance.voice = AVSpeechSynthesisVoice(identifier: configuration.voiceName) ?? voice(for: sentence, locale: configuration.locale)
         utterance.rate = AVSpeechUtteranceDefaultSpeechRate * 1.06
         return await Self.collect(synthesizer, utterance, format: format)
     }
@@ -165,7 +189,14 @@ import HandsaloudCore
             player.play()
             let count = rebuilds, begin = ContinuousClock.now
             meter.follow(track, after: engine.outputNode.presentationLatency)
+            // Speakers can vanish without a word, and then the end of the sentence never comes.
+            let length = Double(rest.frameLength) / rest.format.sampleRate
+            let patience = Task { [engine, player] in
+                try? await Task.sleep(for: .seconds(length + 2.5))
+                if !Task.isCancelled { engine.stop(); player.stop() }
+            }
             await player.scheduleBuffer(rest, at: nil, options: [], completionCallbackType: .dataPlayedBack)
+            patience.cancel()
             guard rebuilds != count, !Task.isCancelled else { return }
             // Carry on from just before the interruption, so no word is lost.
             let played = max(begin.duration(to: .now) / .seconds(1) - 0.15, 0)
@@ -184,11 +215,18 @@ import HandsaloudCore
     }
 
     /// Picks the best installed voice for the language the sentence is written in.
-    private static func voice(for text: String, locale: String) -> AVSpeechSynthesisVoice? {
+    private func voice(for text: String, locale: String) -> AVSpeechSynthesisVoice? {
         let detected = NSLinguisticTagger.dominantLanguage(for: text)
         let preferred = locale.isEmpty ? AVSpeechSynthesisVoice.currentLanguageCode() : locale.replacingOccurrences(of: "_", with: "-")
         // Short sentences are easy to misdetect, so the chosen language wins for them.
         let language = text.count > 24 ? detected ?? preferred : preferred
+        if let known = chosen[language] { return known }
+        let found = Self.bestVoice(language: language, preferred: preferred)
+        chosen[language] = found
+        return found
+    }
+
+    private static func bestVoice(language: String, preferred: String) -> AVSpeechSynthesisVoice? {
         let base = language.prefix(2)
         let candidates = AVSpeechSynthesisVoice.speechVoices().filter { $0.language.hasPrefix(base) && !$0.voiceTraits.contains(.isNoveltyVoice) }
         let best = candidates.max { ($0.quality.rawValue, $0.language == preferred ? 1 : 0) < ($1.quality.rawValue, $1.language == preferred ? 1 : 0) }

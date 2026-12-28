@@ -9,10 +9,12 @@ struct HUDView: View {
     var onDrag: (Bool) -> Void
 
     var body: some View {
-        VStack(spacing: -34) {
-            if layout.isFlipped { Spacer(minLength: 0); words.zIndex(1); orb } else { orb; words.zIndex(1); Spacer(minLength: 0) }
+        // The orb is always the same view, on either side of its words. Another one would lose a drag that is under way.
+        ZStack(alignment: layout.isFlipped ? .bottom : .top) {
+            orb
+            words.padding(layout.isFlipped ? .bottom : .top, PanelLayout.orb - 34)
         }
-        .frame(width: PanelLayout.size.width, height: PanelLayout.size.height)
+        .frame(width: PanelLayout.size.width, height: PanelLayout.size.height, alignment: layout.isFlipped ? .bottom : .top)
         .environment(\.light, model.phase.color)
         .environment(\.colorScheme, .dark)
         .animation(.spring(duration: 0.32, bounce: 0.12), value: model.phase)
@@ -20,15 +22,15 @@ struct HUDView: View {
     }
 
     private var orb: some View {
-        OrbView(model: model, aim: layout.aim, radius: radius, isAsleep: layout.isAsleep, isContained: layout.isTucked)
+        OrbView(model: model, aim: layout.aim, radius: radius, isAsleep: layout.isIdle(model), isContained: layout.isTucked)
             .opacity(layout.isAsleep && !layout.isHovering && !layout.isInNotch ? 0.72 : 1)
             .frame(width: PanelLayout.orb, height: PanelLayout.orb)
             .contentShape(Circle().inset(by: 60))
             .gesture(DragGesture(minimumDistance: 4, coordinateSpace: .global).onChanged { _ in onDrag(true) }.onEnded { _ in onDrag(false) })
             .onTapGesture { model.toggleListening() }
             .accessibilityAddTraits(.isButton)
-            .help(layout.isAsleep ? "Click to wake Handsaloud" : "")
-            .accessibilityHint(layout.isAsleep ? "Wakes Handsaloud and starts listening" : "Starts or stops listening")
+            .help(layout.isIdle(model) ? "Click to wake Handsaloud" : "")
+            .accessibilityHint(layout.isIdle(model) ? "Wakes Handsaloud and starts listening" : "Starts or stops listening")
             .accessibilityAction { model.toggleListening() }
     }
 

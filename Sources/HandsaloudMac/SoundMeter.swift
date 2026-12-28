@@ -85,9 +85,12 @@ public final class SoundMeter: @unchecked Sendable {
     private var began = ContinuousClock.now
     private var voiced = ContinuousClock.now
     private var voicedTotal = 0.0
+    private var arrived = ContinuousClock.now
 
     /// Seconds of voice so far.
     var voicedSeconds: Double { lock.withLock { voicedTotal } }
+    /// When the microphone last delivered anything, even silence.
+    var lastArrival: ContinuousClock.Instant { lock.withLock { arrived } }
     /// How long nobody has spoken.
     public var silence: Duration { lock.withLock { ContinuousClock.now - voiced } }
 
@@ -122,6 +125,7 @@ public final class SoundMeter: @unchecked Sendable {
         lock.withLock {
             self.track = track
             began = .now
+            arrived = .now
             if isVoice { voiced = .now; voicedTotal += seconds }
         }
     }

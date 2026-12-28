@@ -85,7 +85,7 @@ private struct MetalOrb: NSViewRepresentable {
         renderer.radius = radius
         renderer.reducesMotion = reducesMotion
         renderer.sound = sound
-        view.preferredFramesPerSecond = look.isAsleep ? 24 : look.phase == .resting ? 30 : look.phase == .speaking ? 120 : 60
+        view.preferredFramesPerSecond = look.isAsleep ? 24 : look.phase == .resting || (look.isContained && look.phase == .listening) ? 30 : look.phase == .speaking ? 120 : 60
     }
 }
 

@@ -4,7 +4,7 @@ import Testing
 
 /// Answers requests from memory, so these tests never use the network.
 private final class StubServer: URLProtocol, @unchecked Sendable {
-    struct Reply { var status = 200; var headers: [String: String] = [:]; var body: String }
+    struct Reply { var status = 200; var headers: [String: String] = [:]; var body = ""; var isDropped = false; var isSilent = false }
     nonisolated(unsafe) static var replies: [Reply] = []
     nonisolated(unsafe) static var requests: [URLRequest] = []
     static let lock = NSLock()
@@ -17,6 +17,8 @@ private final class StubServer: URLProtocol, @unchecked Sendable {
             Self.requests.append(request)
             return Self.replies.isEmpty ? Reply(status: 500, body: "") : Self.replies.removeFirst()
         }
+        if reply.isSilent { return }
+        if reply.isDropped { client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost)); return }
         client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: reply.status, httpVersion: nil, headerFields: reply.headers)!, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data(reply.body.utf8))
         client?.urlProtocolDidFinishLoading(self)
@@ -55,6 +57,48 @@ private final class StubServer: URLProtocol, @unchecked Sendable {
         let sent = try #require(StubServer.requests.first)
         #expect(sent.url?.absoluteString == "https://openrouter.ai/api/v1/chat/completions")
         #expect(sent.value(forHTTPHeaderField: "Authorization") == "Bearer test-key")
+    }
+
+    @Test func aConnectionThatWasClosedIsReplacedAtOnce() async throws {
+        let client = StubServer.client([.init(isDropped: true), .init(body: good)])
+        #expect(try await client.reply(to: request) { _ in }.text == "Hello")
+        let voice = StubServer.client([.init(isDropped: true), .init(body: "sound")])
+        #expect(try await voice.speech("Hello.") == Data("sound".utf8))
+    }
+
+    @Test func aSilentModelIsAskedOnceMoreAndThenGivenUp() async throws {
+        var client = StubServer.client([.init(isSilent: true), .init(body: good)])
+        client.longestSilence = 0.6
+        #expect(try await client.reply(to: request) { _ in }.text == "Hello")
+        client = StubServer.client([.init(isSilent: true), .init(isSilent: true), .init(body: good)])
+        client.longestSilence = 0.6
+        await #expect(throws: OpenRouterError.self) { try await client.reply(to: request) { _ in } }
+    }
+
+    @Test func moreThinkingGetsMoreTime() {
+        var request = request
+        let client = StubServer.client([])
+        request.reasoningEffort = "low"
+        #expect(client.patience(for: request) == 30)
+        request.reasoningEffort = "high"
+        #expect(client.patience(for: request) == 120)
+    }
+
+    @Test func aStuckCallIsLeftBehind() async {
+        let clock = ContinuousClock()
+        let time = await clock.measure {
+            await #expect(throws: DesktopError.self) { try await limited(.milliseconds(80), or: "Stuck.") { await Self.neverMind(for: 2) } }
+        }
+        #expect(time < .seconds(1))
+        let task = Task { try await limited(.seconds(5), or: "Stuck.") { await Self.neverMind(for: 2) } }
+        let stopped = await clock.measure { task.cancel(); _ = await task.result }
+        #expect(stopped < .seconds(1))
+        #expect((try? await limited(.seconds(1), or: "") { 7 }) == 7)
+    }
+
+    /// Does not react to being cancelled, like a system call.
+    private static func neverMind(for seconds: Double) async {
+        await withCheckedContinuation { done in DispatchQueue.global().asyncAfter(deadline: .now() + seconds) { done.resume() } }
     }
 
     @Test func speechCarriesTheVoiceAndPrivacyChoices() async throws {

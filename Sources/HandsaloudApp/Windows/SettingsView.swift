@@ -54,6 +54,11 @@ struct SettingsView: View {
         CommitField(title: "Use another model", prompt: "provider/model-name", value: isPreset ? "" : model.configuration.model) {
             if !$0.isEmpty { model.save("HANDSALOUD_MODEL", $0) }
         }
+        if model.configuration.model != ModelPreset.quick {
+            Toggle(isOn: Binding(get: { !model.configuration.quickModel.isEmpty }, set: { model.save("HANDSALOUD_QUICK_MODEL", $0 ? ModelPreset.quick : "") })) {
+                label("Quick start", "A small, fast model begins each task, and hands over to the one above when it gets hard.")
+            }.toggleStyle(GlowSwitch())
+        }
         group("Thinking", note: "More careful is slower and costs more.") {
             Segments(title: "Thinking", options: [("low", "Quick"), ("medium", "Balanced"), ("high", "Careful")], selection: text("HANDSALOUD_REASONING", \.reasoningEffort))
         }
@@ -121,7 +126,7 @@ struct SettingsView: View {
     @ViewBuilder private var orbPage: some View {
         group("Where it sleeps", note: Notch.current == nil
             ? "No connected screen has a notch, so the orb floats."
-            : "Both versions wake in the middle of the screen. You can switch at any time.") {
+            : "Floating, it comes to the middle of the screen when you call it. In the notch, it stays there while you talk, and comes out only for subtitles, typing, questions and problems.") {
             PlacePicker(selection: setting("HANDSALOUD_SLEEP_PLACE", \.sleepPlace))
         }
     }

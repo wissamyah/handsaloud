@@ -129,6 +129,17 @@ private final class Questions: @unchecked Sendable {
         }
     }
 
+    @Test func theDesktopIsShownFromTheBackground() async {
+        let screen = Screen(), questions = Questions(false)
+        _ = await agent(Replies(), screen, scope: WorkScope(place: .background), questions: questions).perform(.showDesktop)
+        #expect(await screen.commands == [.showDesktop])
+        #expect(questions.all.isEmpty)
+    }
+
+    @Test func theBackgroundIsNeverAnExcuse() {
+        #expect(Prompt.system(mode: .act, scope: WorkScope(place: .background)).contains("Never tell them that you cannot do something because you are in the background"))
+    }
+
     @Test func dragsAreRefusedInTheBackground() async {
         let screen = Screen()
         _ = await agent(Replies([call("drag", #"{"from":{"element":1},"to":{"element":2}}"#)]), screen, scope: WorkScope(place: .background)).run("Move it")
@@ -264,6 +275,19 @@ private final class Questions: @unchecked Sendable {
         #expect(OrbTiming.wait(words: 40, workedBehind: 30, isConversing: true) == 0)
         // Something that started by itself makes way at once.
         #expect(OrbTiming.wait(words: 0, workedBehind: 0, isConversing: false) == 1.2)
+    }
+
+    @Test func leavesTheNotchOnlyToShowSomething() {
+        func stays(_ place: SleepPlace = .notch, hasNotch: Bool = true, needsText: Bool = false, isTyping: Bool = false, isAsking: Bool = false, isTeaching: Bool = false) -> Bool {
+            OrbTiming.staysInNotch(rests: place, hasNotch: hasNotch, needsText: needsText, isTyping: isTyping, isAsking: isAsking, isTeaching: isTeaching)
+        }
+        #expect(stays())
+        #expect(!stays(.floating))
+        #expect(!stays(hasNotch: false))
+        #expect(!stays(needsText: true))
+        #expect(!stays(isTyping: true))
+        #expect(!stays(isAsking: true))
+        #expect(!stays(isTeaching: true))
     }
 
     @Test func theModelHearsAboutAnInterruption() {

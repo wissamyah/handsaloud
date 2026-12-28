@@ -237,7 +237,7 @@ final class OrbRenderer: NSObject, MTKViewDelegate {
 
         if let pass = commands.makeRenderCommandEncoder(descriptor: Self.pass(scene)) {
             pass.setRenderPipelineState(orb)
-            if asleep > 0.98, radius < 0.2 {
+            if max(asleep, contained) > 0.98, radius < 0.2 {
                 // Small and always moving, so nothing is drawn where nothing can be seen.
                 let half = Int(height * 0.18), middle = (target.width / 2, target.height / 2)
                 let left = max(middle.0 - half, 0), top = max(middle.1 - half, 0)

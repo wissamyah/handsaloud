@@ -3,6 +3,12 @@ import HandsaloudCore
 import ScreenCaptureKit
 import UniformTypeIdentifiers
 
+/// Hands over a system object that is only ever used in one place at a time.
+struct Carried<Value>: @unchecked Sendable {
+    var value: Value
+    init(_ value: Value) { self.value = value }
+}
+
 /// Takes pictures of what a task may see, always without Handsaloud's own windows.
 actor ScreenCapture {
     /// What a picture may show.
@@ -27,8 +33,16 @@ actor ScreenCapture {
 
     func screenshot(_ view: View, longEdge: Int = 1440) async throws -> Screenshot {
         let target = try await target(view)
-        let image = try await SCScreenshotManager.captureImage(contentFilter: target.filter, configuration: Self.settings(target.region, longEdge: longEdge))
+        let image = try await Self.image(target, longEdge: longEdge)
         return try Self.screenshot(image, region: target.region)
+    }
+
+    /// The system can leave a request unanswered, for example after sleep.
+    private static func image(_ target: Target, longEdge: Int) async throws -> CGImage {
+        let request = Carried((target.filter, settings(target.region, longEdge: longEdge)))
+        return try await limited(.seconds(4), or: "The screen could not be read.") {
+            Carried(try await SCScreenshotManager.captureImage(contentFilter: request.value.0, configuration: request.value.1))
+        }.value
     }
 
     private static func screenshot(_ image: CGImage, region: CGRect) throws -> Screenshot {
@@ -59,7 +73,7 @@ actor ScreenCapture {
     /// A tiny greyscale picture, for noticing whether anything is still moving.
     func thumbprint(_ view: View) async -> [UInt8]? {
         guard let target = try? await target(view),
-              let image = try? await SCScreenshotManager.captureImage(contentFilter: target.filter, configuration: Self.settings(target.region, longEdge: 96)) else { return nil }
+              let image = try? await Self.image(target, longEdge: 96) else { return nil }
         var pixels = [UInt8](repeating: 0, count: 96 * 60)
         let drawn = pixels.withUnsafeMutableBytes { buffer -> Bool in
             guard let context = CGContext(data: buffer.baseAddress, width: 96, height: 60, bitsPerComponent: 8, bytesPerRow: 96,
@@ -74,6 +88,11 @@ actor ScreenCapture {
         guard CGPreflightScreenCaptureAccess() else {
             throw DesktopError("Handsaloud needs the Screen Recording permission. Turn it on in System Settings, Privacy & Security.")
         }
+        switch view {
+        case .window(let pid, _), .app(let pid):
+            if let app = NSRunningApplication(processIdentifier: pid), SafetyGate.isProtected(bundleID: app.bundleIdentifier ?? "", name: app.localizedName ?? "") { throw DesktopError("This app holds passwords, so Handsaloud does not look at it.") }
+        case .display: break
+        }
         if case .window(let pid, let frame) = view {
             guard let found = Self.window(of: pid, near: frame) else { throw DesktopError("The app shows no window.") }
             // A new window is not in the list yet.
@@ -83,17 +102,22 @@ actor ScreenCapture {
         }
 
         // Listing windows is slow, and the list only matters for telling apps apart.
-        if content == nil || ContinuousClock.now - fetched > .seconds(5) { try await refresh() }
+        // An app that just came to the front is not in an older list, and it could be one that holds passwords.
+        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let isNew = front.map { pid in content?.applications.contains { $0.processID == pid } != true } ?? false
+        if content == nil || ContinuousClock.now - fetched > (isNew ? .milliseconds(300) : .seconds(5)) { try await refresh() }
         guard let content else { throw DesktopError("The screen could not be read.") }
         var only: pid_t?
         if case .app(let pid) = view { only = pid }
-        let point = await Self.workingPoint(only)
+        let point = Self.workingPoint(only)
         guard let display = content.displays.first(where: { $0.frame.contains(point) }) ?? content.displays.first else {
             throw DesktopError("No display was found.")
         }
         guard let only else {
-            let own = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
-            return Target(filter: SCContentFilter(display: display, excludingApplications: own, exceptingWindows: []), region: display.frame, key: "display \(display.displayID)")
+            // Apps that hold passwords are never in a picture.
+            let hidden = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier || SafetyGate.isProtected(bundleID: $0.bundleIdentifier, name: $0.applicationName) }
+            let key = hidden.map { "\($0.processID)" }.sorted().joined(separator: " ")
+            return Target(filter: SCContentFilter(display: display, excludingApplications: hidden, exceptingWindows: []), region: display.frame, key: "display \(display.displayID) without \(key)")
         }
         // Without the app there is no picture at all, never a picture of everything.
         if !content.applications.contains(where: { $0.processID == only }) { try await refresh() }
@@ -104,7 +128,9 @@ actor ScreenCapture {
     }
 
     private func refresh() async throws {
-        content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        content = try await limited(.seconds(4), or: "The screen could not be read.") {
+            Carried(try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false))
+        }.value
         fetched = .now
     }
 
@@ -135,7 +161,7 @@ actor ScreenCapture {
     }
 
     /// The middle of the window that is worked in, which says which display is in use.
-    @MainActor private static func workingPoint(_ only: pid_t?) -> CGPoint {
+    private static func workingPoint(_ only: pid_t?) -> CGPoint {
         if let pid = only ?? NSWorkspace.shared.frontmostApplication?.processIdentifier, let window = windows(.optionOnScreenOnly, of: pid).first {
             return CGPoint(x: window.frame.midX, y: window.frame.midY)
         }

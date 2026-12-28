@@ -57,7 +57,13 @@ public actor Agent {
     private let configuration: Configuration
     private let approve: Approve
     private let onEvent: @Sendable (AgentEvent) -> Void
-    private let space: CoordinateSpace
+    private var space: CoordinateSpace
+    /// The quick model is at work. A task moves to the main model once, and never back.
+    private var isQuick: Bool
+    /// Waiting for a change on the screen, which ends when the person speaks.
+    private var watching: Task<Bool, Never>?
+    /// Steps of the quick model that went wrong.
+    private var stumbles = 0
     private let gate: SafetyGate
     private let source: RequestSource
     private let helper: (any Helper)?
@@ -83,7 +89,8 @@ public actor Agent {
         self.recap = Array(recap.suffix(4))
         self.approve = approve
         self.onEvent = onEvent
-        space = CoordinateSpace(model: configuration.model)
+        isQuick = !configuration.quickModel.isEmpty && configuration.quickModel != configuration.model
+        space = CoordinateSpace(model: isQuick ? configuration.quickModel : configuration.model)
         self.source = source
         let scope = scope ?? WorkScope(configuration)
         self.scope = scope
@@ -98,6 +105,7 @@ public actor Agent {
     public func steer(_ text: String, isOwnWords: Bool = true) {
         steering.append(text)
         if isOwnWords { said.append(text) }
+        watching?.cancel()
     }
 
     /// Runs a command that needs no model, through the same safety gate.
@@ -168,21 +176,27 @@ public actor Agent {
                                     conversation: conversation, source: source, library: await helper?.context(for: request)),
                   jpegs: observation.pictures),
         ]
-        let tools = Toolbox.definitions(for: configuration.mode, scope: scope, hasLibrary: helper != nil)
         let sessionID = UUID().uuidString
+        // Kept for the whole task, also after coming forward, so the prompt cache stays warm.
+        let startScope = scope
         var total = Usage()
         var history: [ToolCall] = []
         var nudged = false
+        var quickSteps = 0
 
         for _ in 0..<configuration.maxSteps {
             try Task.checkCancellation()
             if configuration.maxCostPerTask > 0, total.cost >= configuration.maxCostPerTask {
                 return .failed("Stopped at your limit of \(Self.dollars(configuration.maxCostPerTask)) for one task. Say \"continue\" to keep going.")
             }
-            let chat = ChatRequest(configuration: configuration, messages: messages, tools: tools, sessionID: sessionID)
+            let tools = Toolbox.definitions(for: configuration.mode, scope: startScope, hasLibrary: helper != nil, isQuick: isQuick)
+            let chat = ChatRequest(configuration: configuration, messages: messages, tools: tools, sessionID: sessionID, isQuick: isQuick)
             var time = StepTime()
             let clock = ContinuousClock(), asked = clock.now, first = FirstAnswer()
-            let reply = try await provider.reply(to: chat) { [onEvent] in first.note(); onEvent(.text($0)) }
+            let reply: ChatReply
+            do { reply = try await provider.reply(to: chat) { [onEvent] in first.note(); onEvent(.text($0)) } }
+            // The quick model is only a shortcut, so its problems are not yours.
+            catch let error as OpenRouterError where isQuick && first.at == nil && ![.badKey, .noCredit].contains(error.kind) { switchModel(); continue }
             time.reply = clock.now - asked
             time.firstAnswer = first.at.map { $0 - asked } ?? time.reply
             onEvent(.replyEnded)
@@ -190,6 +204,10 @@ public actor Agent {
             onEvent(.usage(total))
             try Task.checkCancellation()
 
+            if isQuick {
+                quickSteps += 1
+                if ["length", "content_filter", "error"].contains(reply.finishReason) || (reply.toolCalls.isEmpty && reply.text.isEmpty) { switchModel(); continue }
+            }
             switch reply.finishReason {
             case "length": return .failed("The model's reply was cut off. Try a smaller request.")
             case "content_filter": return .failed("The model declined this request.")
@@ -217,6 +235,8 @@ public actor Agent {
             var mark = clock.now
             let (wantsLook, usedPosition) = try await runBatch(reply.toolCalls, history: &history)
             time.actions = clock.now - mark
+            // Before the next look, because models count positions in different ways.
+            if isQuick, stumbles >= Self.mostStumbles || quickSteps >= Self.mostQuickSteps { switchModel() }
             mark = clock.now
             await desktop.settle()
             time.settling = clock.now - mark
@@ -236,6 +256,19 @@ public actor Agent {
             onEvent(.thinking)
         }
         return .failed("Stopped after \(configuration.maxSteps) steps. Say \"continue\" to keep going.")
+    }
+
+    /// Two mistakes or a long task mean that it needs more care.
+    private static let mostStumbles = 2, mostQuickSteps = 8
+
+    private func switchModel() {
+        guard isQuick else { return }
+        isQuick = false
+        let before = space
+        space = CoordinateSpace(model: configuration.model)
+        messages = messages.map(\.withoutReasoning)
+        // Nothing new will be looked at before the next question, so the positions are written again.
+        if before != space, case .user = messages.last { messages.append(.user(text: observation.description(space: space))) }
     }
 
     private func takeSteering() -> String {
@@ -259,6 +292,7 @@ public actor Agent {
             do {
                 let action = try Toolbox.action(from: call)
                 if action == .look { wantsLook = true }
+                if action == .handOver { stumbles = Self.mostStumbles }
                 if case .watch = action, configuration.vision != .demand { wantsLook = true }
                 usedPosition = usedPosition || action.usesPosition
                 result = try await execute(action)
@@ -269,9 +303,11 @@ public actor Agent {
             history.append(call)
             if history.suffix(3).count == 3, Set(history.suffix(3).map { $0.name + $0.arguments }).count == 1 {
                 text += " You have now done exactly this three times. Try another way, or ask the person."
+                stumbles = Self.mostStumbles
             }
             messages.append(.tool(callID: call.id, content: text))
             halted = result.isError
+            if result.isError, !result.wasDeclined { stumbles += 1 }
         }
         return (wantsLook, usedPosition)
     }
@@ -299,6 +335,8 @@ public actor Agent {
         let summary = Self.summary(of: action, live: first.live)
         let point = first.hasPlace ? first.live?.point : nil
         if let refusal = await outsideScope(action) { return StepResult(text: refusal, isError: true) }
+
+        if action == .handOver { return StepResult(text: "Carry on from here.") }
 
         if case .mark(let kind, _, let note) = action, let live = first.live {
             onEvent(.marked(kind, live.point, frame: live.frame, note: note))
@@ -350,6 +388,8 @@ public actor Agent {
         guard let now, now.bundleID == old.bundleID, now.isSecure == old.isSecure else { return nil }
         // A menu command belongs to the app, whichever field has the cursor.
         if case .menu = action {} else if now.label != old.label { return nil }
+        // Return sends what is written now, which may be another draft than the one you said yes to.
+        if case .press(let chord, _) = action, chord.key == "return", now.value != old.value { return nil }
         var result = before
         result.live = now
         return result
@@ -394,6 +434,7 @@ public actor Agent {
         case .scroll(let direction, let amount, _): try await desktop.perform(.scroll(direction, amount: amount, at: point))
         case .menu(let path): try await desktop.perform(.menu(path))
         case .openApp(let name): try await desktop.perform(.openApp(name))
+        case .showDesktop: try await desktop.perform(.showDesktop)
         case .openURL(let url, let app): try await desktop.perform(.openURL(url, app: app))
         case .wait(let seconds): try await Task.sleep(for: .seconds(seconds))
         case .comeForward:
@@ -402,15 +443,20 @@ public actor Agent {
             scope.place = .front
             onEvent(.cameForward)
             try await desktop.begin(scope)
-        case .look, .mark, .watch, .remember, .forget, .schedule, .unschedule, .runTask: break
+        case .look, .mark, .watch, .handOver, .remember, .forget, .schedule, .unschedule, .runTask: break
         }
     }
 
     /// Checks that need the desktop, before anyone is asked.
     private func outsideScope(_ action: Action) async -> String? {
         if scope.place == .background, case .drag = action { return "Dragging needs the pointer, so it cannot be done in the background. Find another way, or use come_forward." }
-        guard let only = scope.onlyApp, case .openApp(let name) = action else { return nil }
-        return await desktop.bundleID(ofApp: name) == only ? nil : "Private mode is on. Only the chosen app may be used."
+        let wanted: String? = switch action { case .openApp(let name): name; case .openURL(_, let app): app; default: nil }
+        guard let wanted else { return nil }
+        // "Keychain" also finds Keychain Access, so what counts is the app that would open.
+        let id = await desktop.bundleID(ofApp: wanted)
+        if let id, SafetyGate.isProtected(bundleID: id) { return "\(ScreenState.clean(wanted, 60)) holds passwords, so Handsaloud stays out of it." }
+        guard let only = scope.onlyApp, case .openApp = action else { return nil }
+        return id == only ? nil : "Private mode is on. Only the chosen app may be used."
     }
 
     // MARK: Memory, schedules and taught tasks
@@ -427,7 +473,12 @@ public actor Agent {
     private func keep(_ action: Action) async throws -> StepResult? {
         if case .watch(let seconds) = action {
             onEvent(.watching)
-            return StepResult(text: await desktop.watch(for: seconds) ? "Something changed." : "Nothing changed in \(Int(seconds)) seconds.")
+            let watch = Task { [desktop] in await desktop.watch(for: seconds) }
+            watching = watch
+            defer { watching = nil }
+            let changed = await withTaskCancellationHandler { await watch.value } onCancel: { watch.cancel() }
+            if !steering.isEmpty { return StepResult(text: "Stopped watching, because the person spoke.") }
+            return StepResult(text: changed ? "Something changed." : "Nothing changed in \(Int(seconds)) seconds.")
         }
         switch action {
         case .remember, .forget, .schedule, .unschedule, .runTask: break
@@ -555,6 +606,8 @@ public actor Agent {
         case .unschedule: return "Delete this schedule"
         case .runTask(let name): return "Do “\(ScreenState.clean(name, 60))”"
         case .comeForward: return "Come to the front"
+        case .showDesktop: return "Show the desktop"
+        case .handOver: return "Think it over"
         }
     }
 

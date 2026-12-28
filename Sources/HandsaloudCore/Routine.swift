@@ -151,7 +151,7 @@ public struct RoutineRecorder: Sendable {
             // The rest of something private is private too.
             if steps.last?.kind == .secret { return }
             if target.isSecure || Self.isPrivateField(target) { addSecret(step(.secret)); return }
-            if SafetyGate.terminals.contains(target.bundleID) {
+            if SafetyGate.isTerminal(target) {
                 addSecret(step(.secret), note: "What you type in \(target.appName) is not recorded, because it may be a password. You type it yourself each time.")
                 return
             }

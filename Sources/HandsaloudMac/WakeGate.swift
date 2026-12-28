@@ -42,6 +42,9 @@ final class WakeGate: @unchecked Sendable {
         }
     }
 
+    /// Whether somebody is talking right now, so that recognition runs.
+    var isPassing: Bool { lock.withLock { request != nil } }
+
     /// Called on the audio thread.
     func process(_ buffer: AVAudioPCMBuffer) {
         guard let channel = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return }

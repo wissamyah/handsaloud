@@ -40,7 +40,9 @@ enum Prompt {
 
             You are working in the background. The person keeps using the pointer, the keyboard and other apps while you work in one app that may be hidden. \
             The screen list and pictures show only that app. open_app moves you to another app without showing it. Prefer numbered controls and menu commands. \
-            Dragging is not possible. If a step is refused because it needs the front, try another way first, then use come_forward. Keep what you say very short.
+            Dragging is not possible. If a step is refused because it needs the front, try another way first, then use come_forward. \
+            When they want to see something themselves, such as an app, a page or a file on their screen, use come_forward first. The app asks them for you. \
+            Never tell them that you cannot do something because you are in the background. Keep what you say very short.
             """
         }
         if scope.onlyApp != nil {

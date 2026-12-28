@@ -24,6 +24,7 @@ public enum InstantCommand: Equatable, Sendable {
             }
             return .action(.scroll(direction, amount: amount, at: nil))
         }
+        if text.wholeMatch(of: /(show|see|view|open|go to|take me to|let me see|bring up)( me)?( my| the)?( mac's)? desktop|(hide|clear) (everything|(all )?(my |the )?windows)|(bring back|show)( all)?( my| the)? windows( again)?/) != nil { return .action(.showDesktop) }
         if let match = text.wholeMatch(of: /(?:open|launch|switch to|go to|show) (?:the )?(.+?)(?: app)?/) {
             let name = String(match.1)
             if name.contains("."), !name.contains(" "), let url = Toolbox.webURL(name) { return .action(.openURL(url)) }
@@ -59,6 +60,9 @@ public enum InstantCommand: Equatable, Sendable {
 /// A spoken answer to "Shall I go ahead?".
 public enum SpokenAnswer: Equatable, Sendable {
     case yes, no
+
+    /// Words people also say to each other. They do not approve what another program or a schedule asks for.
+    public static func isCasual(_ speech: String) -> Bool { ["ok", "okay", "sure", "yeah", "yep"].contains(Phrase.normalize(speech)) }
 
     /// Only a short, complete answer counts, so a longer sentence never approves anything by accident.
     public init?(_ speech: String) {

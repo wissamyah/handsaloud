@@ -45,7 +45,14 @@ final class LiveScreen: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
         let stream = SCStream(filter: filter, configuration: settings, delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         lock.withLock { state = State(isRunning: true) }
-        do { try await stream.startCapture() } catch { lock.withLock { state = State() }; throw error }
+        let carried = Carried(stream)
+        do { try await limited(.seconds(4), or: "The screen could not be watched.") { try await carried.value.startCapture() } }
+        catch {
+            lock.withLock { state = State() }
+            // It may still start later, and must not run on unseen.
+            Task { try? await carried.value.stopCapture() }
+            throw error
+        }
         self.stream = stream
         self.key = key
         for _ in 0..<50 {
@@ -61,7 +68,9 @@ final class LiveScreen: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
         stream = nil
         key = ""
         lock.withLock { state = State() }
-        try? await old?.stopCapture()
+        guard let old else { return }
+        let carried = Carried(old)
+        try? await limited(.seconds(2), or: "") { try await carried.value.stopCapture() }
     }
 
     /// A new request has not seen anything yet.

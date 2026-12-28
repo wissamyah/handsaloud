@@ -12,6 +12,8 @@ public struct LiveTarget: Equatable, Sendable {
     public var bundleID: String
     public var windowTitle: String
     public var isSecure: Bool
+    /// The button that Return presses in this window. Only known for the control with the keyboard.
+    public var defaultButton = ""
     /// Belongs to Handsaloud itself.
     public var isOwn: Bool
 
@@ -43,6 +45,8 @@ public enum DesktopCommand: Equatable, Sendable {
     case openURL(URL, app: String? = nil)
     /// Brings the app that was used in the background to the front.
     case comeForward
+    /// Moves every window aside, or back again.
+    case showDesktop
 }
 
 public struct DesktopError: LocalizedError, Equatable, Sendable {

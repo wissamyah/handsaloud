@@ -37,6 +37,31 @@ import Testing
         #expect(try EnvFile(contentsOf: file).values["NEW"] == "a b")
     }
 
+    @Test func oneSettingNeverCostsYouTheOthers() throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let file = folder.appending(path: ".env"), link = folder.appending(path: "link")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        // "café" as an older editor saves it.
+        try (Data("# caf".utf8) + Data([0xE9]) + Data("\nOPENROUTER_API_KEY=key\n".utf8)).write(to: file)
+        #expect(try EnvFile(contentsOf: file).values["OPENROUTER_API_KEY"] == "key")
+        try EnvFile.write("HANDSALOUD_SUBTITLES", value: "false", to: file)
+        #expect(try String(contentsOf: file, encoding: .utf8) == "# café\nOPENROUTER_API_KEY=key\nHANDSALOUD_SUBTITLES=false\n")
+        // A link stays a link.
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
+        try EnvFile.write("NEW", value: "1", to: link)
+        #expect(try EnvFile(contentsOf: file).values["NEW"] == "1")
+        #expect(try FileManager.default.destinationOfSymbolicLink(atPath: link.path) == file.path)
+        // A file that cannot be read is left alone.
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: file.path)
+        #expect(throws: (any Error).self) { try EnvFile.write("NEW", value: "2", to: file) }
+        let loader = ConfigurationLoader(environment: ["HANDSALOUD_ENV_FILE": file.path], bundleURL: folder, supportDirectory: folder)
+        #expect(!loader.isReadable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        #expect(loader.isReadable)
+        #expect(try EnvFile(contentsOf: file).values["OPENROUTER_API_KEY"] == "key")
+    }
+
     @Test func keyIsNeverSentOverPlainHTTPToAnotherMachine() {
         #expect(Configuration(values: ["HANDSALOUD_BASE_URL": "http://evil.example/v1"]).baseURL.host() == "openrouter.ai")
         #expect(Configuration(values: ["HANDSALOUD_BASE_URL": "http://localhost:11434/v1"]).baseURL.port == 11434)

@@ -34,6 +34,36 @@ import Testing
         #expect(words("I like the name Handsaloud") == "I like the name Handsaloud")
     }
 
+    /// The recogniser starts over with a new microphone, and must not take back what was said before.
+    @Test func wordsSurviveANewMicrophone() {
+        #expect(SpeechInput.join("open the invoice", "from last week") == "open the invoice from last week")
+        #expect(SpeechInput.join("", "open Safari") == "open Safari")
+        #expect(SpeechInput.join("open Safari", "") == "open Safari")
+    }
+
+    @Test func theMicrophoneStaysTheSameDuringAConversation() {
+        // Asleep, the ordinary one. While it works, speaks and waits for your answer, the one without its voice.
+        #expect(MicrophoneChoice().kind == .chosen)
+        #expect(MicrophoneChoice(needsClean: true, current: .chosen).kind == .clean)
+        #expect(MicrophoneChoice(needsClean: true, isPressed: true, current: .clean).kind == .clean)
+        // A question outside a conversation is answered into the microphone that is already open.
+        #expect(MicrophoneChoice(isPressed: true, current: .clean).kind == .clean)
+        // Not changed in the moment somebody presses the button to speak.
+        #expect(MicrophoneChoice(needsClean: true, isPressed: true, current: .chosen).kind == .chosen)
+    }
+
+    @Test func headphonesNeedNoFilterAndKeepTheirSound() {
+        #expect(MicrophoneChoice(needsClean: true, hearsSpeakers: false).kind == .chosen)
+        #expect(MicrophoneChoice(needsClean: true, hearsSpeakers: false, isBluetooth: true).kind == .builtIn)
+        #expect(MicrophoneChoice(isBluetooth: true, isPressed: true, current: .builtIn).kind == .chosen)
+    }
+
+    @Test func aLostMicrophoneIsBackQuickly() {
+        #expect(SpeechInput.pause(beforeRecovery: 0) <= .milliseconds(200))
+        #expect(SpeechInput.pause(beforeRecovery: 3) > SpeechInput.pause(beforeRecovery: 0))
+        #expect(SpeechInput.pause(beforeRecovery: 1_000) == .seconds(2))
+    }
+
     @Test func roomNoiseIsNotAVoice() {
         var detector = VoiceDetector()
         for _ in 0..<5 { _ = detector.isVoice(decibels: -140, seconds: 0.1) }

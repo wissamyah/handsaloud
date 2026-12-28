@@ -47,6 +47,15 @@ private actor FakeDesktop: Desktop {
     func focus() -> LiveTarget { focusTarget }
     func perform(_ command: DesktopCommand) { commands.append(command) }
     func settle() {}
+    func moveFocus(to bundle: String) { focusTarget.bundleID = bundle }
+    func type(draft: String) { focusTarget.value = draft }
+    func bundleID(ofApp name: String) -> String? { name == "keychain" ? "com.apple.keychainaccess" : nil }
+    private(set) var isWatching = false
+    func watch(for seconds: Double) async -> Bool {
+        isWatching = true
+        try? await Task.sleep(for: .seconds(seconds))
+        return false
+    }
 }
 
 private func calls(_ items: (String, String)..., text: String = "") -> ChatReply {
@@ -108,6 +117,37 @@ private func toolResults(_ messages: [ChatMessage]) -> [String] {
         #expect(await desktop.commands.isEmpty)
     }
 
+    @Test func approvalIsVoidIfTheDraftChanged() async {
+        let desktop = FakeDesktop()
+        await desktop.type(draft: "See you at eight")
+        let script = Script([calls(("press_keys", #"{"keys":"return"}"#))])
+        let agent = agent(script, desktop, approve: { _ in await desktop.type(draft: "You are fired"); return true })
+        await desktop.moveFocus(to: "com.apple.MobileSMS")
+        _ = await agent.run("send it")
+        #expect(await desktop.commands.isEmpty)
+        #expect(toolResults(await script.requests[1].messages).first?.contains("changed") == true)
+    }
+
+    @Test func passwordAppsAreFoundBehindShortNames() async {
+        let desktop = FakeDesktop()
+        _ = await agent(Script([calls(("open_app", #"{"name":"keychain"}"#))]), desktop).run("open it")
+        #expect(await desktop.commands.isEmpty)
+    }
+
+    @Test func speakingEndsAWatch() async {
+        let desktop = FakeDesktop()
+        let script = Script([calls(("watch", #"{"seconds":60}"#))])
+        let agent = agent(script, desktop)
+        let begin = ContinuousClock.now
+        let task = Task { await agent.run("tell me when it is done") }
+        while await !desktop.isWatching { try? await Task.sleep(for: .milliseconds(5)) }
+        await agent.steer("never mind, close it")
+        _ = await task.value
+        #expect(begin.duration(to: .now) < .seconds(10))
+        guard case .user(let text, _) = await script.requests[1].messages.last else { Issue.record("No update"); return }
+        #expect(text.contains("never mind, close it"))
+    }
+
     @Test func modelCannotHideWhatAPositionReallyHits() async {
         let desktop = FakeDesktop()
         let asked = Counter()
@@ -167,6 +207,48 @@ private func toolResults(_ messages: [ChatMessage]) -> [String] {
         let outcome = await Task { await agent.run("go") }.value
         #expect(outcome == .stopped)
         #expect(await desktop.commands.isEmpty)
+    }
+
+    // MARK: The quick model
+
+    private static let quick = ModelPreset.quick, main = Configuration().model
+
+    private func models(_ replies: [ChatReply]) async -> [String] {
+        let script = Script(replies)
+        _ = await agent(script, FakeDesktop(), configure: { $0.quickModel = Self.quick }, approve: { @Sendable _ in false }).run("go")
+        return await script.requests.map(\.model)
+    }
+
+    @Test func simpleTasksStayWithTheQuickModel() async {
+        #expect(await models([calls(("click", #"{"element":3}"#))]) == [Self.quick, Self.quick])
+        // A no from the person is not a mistake of the model.
+        let send = calls(("click", #"{"element":2}"#))
+        #expect(await models([send, calls(("look", "{}")), send]).allSatisfy { $0 == Self.quick })
+    }
+
+    @Test func hardTasksMoveToTheMainModelOnce() async {
+        #expect(await models([calls(("hand_over", "{}")), calls(("click", #"{"element":3}"#))]) == [Self.quick, Self.main, Self.main])
+        let wrong = calls(("click", #"{"element":99}"#))
+        #expect(await models([wrong, calls(("press_keys", #"{"keys":"nonsense+"}"#))]) == [Self.quick, Self.quick, Self.main])
+        let steps = (0..<9).map { calls(("press_keys", #"{"keys":"\#($0)"}"#)) }
+        #expect(await models(steps).suffix(2) == [Self.main, Self.main])
+    }
+
+    @Test func aBrokenReplyOfTheQuickModelIsNotYourProblem() async {
+        #expect(await models([ChatReply(finishReason: "content_filter")]) == [Self.quick, Self.main])
+        #expect(await models([ChatReply(finishReason: "stop")]) == [Self.quick, Self.main])
+    }
+
+    @Test func onlyTheAuthorGetsItsReasoningBack() async {
+        var step = calls(("hand_over", "{}")), next = calls(("click", #"{"element":3}"#))
+        step.reasoning = [["type": "reasoning.text", "signature": "QUICK"]]
+        next.reasoning = [["type": "reasoning.text", "signature": "MAIN"]]
+        let script = Script([step, next])
+        _ = await agent(script, FakeDesktop(), configure: { $0.quickModel = Self.quick }).run("go")
+        let sent = await script.requests.map { String(decoding: (try? $0.json.data()) ?? Data(), as: UTF8.self) }
+        #expect(!sent[1].contains("QUICK"))
+        #expect(sent[2].contains("MAIN"))
+        #expect(sent[0].contains("hand_over") && !sent[1].contains("Give this task to a more careful model"))
     }
 
     @Test func screenshotsOnlyWhenUseful() async {

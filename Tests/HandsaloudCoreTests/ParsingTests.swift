@@ -49,8 +49,25 @@ import Testing
         #expect(InstantCommand.parse("Open the door", isApp: isApp) == nil)
         #expect(InstantCommand.parse("Go to example.com") == .action(.openURL(URL(string: "https://example.com")!)))
         #expect(InstantCommand.parse("Stop.") == .stop)
+        for words in ["Show me my desktop.", "Show the desktop", "Can you show me my desktop, please?", "Hide all my windows", "Bring back my windows"] {
+            #expect(InstantCommand.parse(words) == .action(.showDesktop), "\(words)")
+        }
+        #expect(InstantCommand.parse("Show me the desktop version of this page") == nil)
         #expect(InstantCommand.parse("Undo the last paragraph and rewrite it") == nil)
         #expect(InstantCommand.parse("Open Safari and find flights", isApp: isApp) == nil)
+    }
+
+    @Test func aPauseMeansWhatTheWordsMean() {
+        #expect(TurnTiming.pause(after: "scroll down", isCommand: true) == TurnTiming.quick)
+        #expect(TurnTiming.pause(after: "Find me a flight to Paris", isCommand: false) == TurnTiming.pause)
+        #expect(TurnTiming.pause(after: "Send an email to", isCommand: false) == TurnTiming.patient)
+        #expect(TurnTiming.pause(after: "Write that I am late and", isCommand: false) == TurnTiming.patient)
+        #expect(TurnTiming.pause(after: "", isCommand: false) == TurnTiming.pause)
+    }
+
+    @Test func aCasualYesIsKnown() {
+        #expect(SpokenAnswer.isCasual("Okay.") && SpokenAnswer("Okay.") == .yes)
+        #expect(!SpokenAnswer.isCasual("Yes, go ahead."))
     }
 
     @Test func onlyShortAnswersApprove() {

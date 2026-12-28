@@ -5,11 +5,16 @@ import CoreAudio
 enum Microphone {
     /// Keeping a Bluetooth microphone open makes headphones sound like a phone call, so the built-in one is used instead.
     static func avoidBluetooth(on engine: AVAudioEngine) {
-        guard let current: AudioDeviceID = read(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultInputDevice),
-              [kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE].contains(transport(current)),
+        guard isBluetooth,
               var builtIn = devices().first(where: { transport($0) == kAudioDeviceTransportTypeBuiltIn && hasInput($0) }),
               let unit = engine.inputNode.audioUnit else { return }
         AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &builtIn, UInt32(MemoryLayout<AudioDeviceID>.size))
+    }
+
+    /// Whether the chosen microphone is in Bluetooth headphones.
+    static var isBluetooth: Bool {
+        guard let current: AudioDeviceID = read(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultInputDevice) else { return false }
+        return [kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE].contains(transport(current))
     }
 
     /// Whether the microphone can hear the speakers, so that echo has to be removed.

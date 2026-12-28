@@ -52,6 +52,11 @@ public enum ChatMessage: Equatable, Sendable {
 
     static func user(text: String) -> ChatMessage { .user(text: text, jpegs: []) }
 
+    /// Signed reasoning is only accepted by the model that wrote it.
+    var withoutReasoning: ChatMessage {
+        if case .assistant(let text, let calls, _) = self { .assistant(text: text, toolCalls: calls, reasoning: []) } else { self }
+    }
+
     var json: JSONValue {
         switch self {
         case .system(let text):
@@ -99,12 +104,13 @@ public struct ChatRequest: Sendable {
     /// Keeps one task on the same provider so its prompt cache stays warm.
     public var sessionID: String
 
-    public init(configuration: Configuration, messages: [ChatMessage], tools: [JSONValue], sessionID: String) {
-        model = configuration.model
-        fallbackModels = configuration.fallbackModels
+    /// - Parameter isQuick: uses the quick model instead of the main one.
+    public init(configuration: Configuration, messages: [ChatMessage], tools: [JSONValue], sessionID: String, isQuick: Bool = false) {
+        model = isQuick ? configuration.quickModel : configuration.model
+        fallbackModels = isQuick ? [] : configuration.fallbackModels
         self.messages = messages
         self.tools = tools
-        reasoningEffort = configuration.reasoningEffort
+        reasoningEffort = isQuick ? configuration.quickEffort : configuration.reasoningEffort
         maxTokens = 8_000
         denyDataCollection = configuration.denyDataCollection
         zeroDataRetention = configuration.zeroDataRetention

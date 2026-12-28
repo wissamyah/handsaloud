@@ -29,6 +29,9 @@ actor AccessibilityReader {
     /// The control that was checked last, so the one that is used is the one that was judged.
     private var checked: (point: ScreenPoint, node: AXUIElement)?
 
+    /// Counts for every control. A limit on an app alone would not cover its windows, where the system waits for seconds.
+    init() { AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.25) }
+
     private static let maxElements = 160
     private static let maxTexts = 50
     private static let maxVisited = 4_000
@@ -62,6 +65,10 @@ actor AccessibilityReader {
         checked = nil
         guard let app = readingApp() else { return Snapshot() }
         readPID = app.processIdentifier
+        // Not even its window titles are read.
+        if SafetyGate.isProtected(bundleID: app.bundleIdentifier ?? "", name: app.localizedName ?? "") {
+            return Snapshot(appName: app.localizedName ?? "", bundleID: app.bundleIdentifier ?? "", texts: ["This app holds passwords, so nothing in it is shown to you."])
+        }
         let root = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(root, 0.25)
         if prepared.insert(app.processIdentifier).inserted {
@@ -167,14 +174,35 @@ actor AccessibilityReader {
 
     func focus() -> LiveTarget {
         guard let app = typingApp() else { return LiveTarget(point: .init(x: 0, y: 0)) }
-        let root = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(root, 0.25)
-        guard let node = Self.element(root, kAXFocusedUIElementAttribute) else {
-            return blank(at: .zero, pid: app.processIdentifier)
+        var pid = app.processIdentifier, node: AXUIElement?
+        if !isBehind, let holder = keyboardHolder(front: app) { (node, pid) = holder }
+        if node == nil {
+            let root = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(root, 0.25)
+            node = Self.element(root, kAXFocusedUIElementAttribute)
         }
+        guard let node else { return blank(at: .zero, pid: pid) }
         let info = Self.read(node)
         let point = info.frame.map { CGPoint(x: $0.midX, y: $0.midY) } ?? .zero
-        return target(node, info: info, point: point, pid: app.processIdentifier)
+        var live = target(node, info: info, point: point, pid: pid)
+        if live.role == "text", ["AXTable", "AXOutline", "AXList", "AXBrowser"].contains(info.role) { live.role = "list" }
+        // A sheet counts before the window it belongs to.
+        if let window = Self.element(node, kAXTopLevelUIElementAttribute) ?? Self.element(node, kAXWindowAttribute), let button = Self.element(window, kAXDefaultButtonAttribute) {
+            live.defaultButton = Self.label(Self.read(button), button)
+        }
+        return live
+    }
+
+    /// Spotlight and similar panels take the keyboard without coming to the front.
+    private func keyboardHolder(front: NSRunningApplication) -> (AXUIElement?, pid_t)? {
+        guard let node = Self.element(AXUIElementCreateSystemWide(), kAXFocusedUIElementAttribute) else { return nil }
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(node, &pid) == .success, pid != ownPID else { return nil }
+        if pid == front.processIdentifier { return (node, pid) }
+        // A helper process, such as the one that draws web pages, stands for the app in front.
+        let id = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
+        if id.isEmpty || id.hasPrefix("com.apple.WebKit") || front.bundleIdentifier.map({ id.hasPrefix($0) }) == true { return (node, front.processIdentifier) }
+        return (node, pid)
     }
 
     private func describe(at point: CGPoint) -> (target: LiveTarget, pid: pid_t?) {
@@ -256,14 +284,15 @@ actor AccessibilityReader {
             let items = Self.children(level).flatMap { Self.role($0) == kAXMenuRole ? Self.children($0) : [$0] }
             let titles = items.map { Self.string($0, kAXTitleAttribute) }
             guard let index = Self.bestMatch(name, in: titles) else {
-                let options = titles.filter { !$0.isEmpty && $0 != "Apple" }.prefix(30).joined(separator: ", ")
-                throw DesktopError("There is no \"\(name)\" there. The choices are: \(options).")
+                // History and window menus hold titles that web pages chose, so they are marked like everything on the screen.
+                let options = titles.filter { !$0.isEmpty && $0 != "Apple" }.prefix(30).map { ScreenState.clean($0, 60) }.joined(separator: ", ")
+                throw DesktopError("There is no \"\(name)\" there. The choices are: <screen>\(options)</screen>")
             }
             if depth == path.count - 1 {
-                guard Self.bool(items[index], kAXEnabledAttribute) != false else { throw DesktopError("\"\(titles[index])\" is not available right now.") }
+                guard Self.bool(items[index], kAXEnabledAttribute) != false else { throw DesktopError("\"\(ScreenState.clean(titles[index], 60))\" is not available right now.") }
                 let status = AXUIElementPerformAction(items[index], kAXPressAction as CFString)
                 // Commands that open a dialog often time out although they worked.
-                guard status == .success || status == .cannotComplete else { throw DesktopError("\"\(titles[index])\" could not be chosen.") }
+                guard status == .success || status == .cannotComplete else { throw DesktopError("\"\(ScreenState.clean(titles[index], 60))\" could not be chosen.") }
                 return
             }
             level = items[index]
@@ -354,7 +383,8 @@ actor AccessibilityReader {
         // How menus describe modifiers: Command is assumed, the others are added.
         let wanted = (chord.modifiers.contains(.shift) ? 1 : 0) + (chord.modifiers.contains(.option) ? 2 : 0) + (chord.modifiers.contains(.control) ? 4 : 0)
         var queue = Self.children(bar), next = 0
-        while next < queue.count, next < 1_500 {
+        let deadline = ContinuousClock.now + .milliseconds(1_500)
+        while next < queue.count, next < 1_500, ContinuousClock.now < deadline, !Task.isCancelled {
             let item = queue[next]
             next += 1
             queue += Self.children(item)
@@ -362,7 +392,7 @@ actor AccessibilityReader {
             let isSame = chord.key.count == 1 ? Self.string(item, kAXMenuItemCmdCharAttribute).lowercased() == chord.key
                 : (Self.copy(item, kAXMenuItemCmdVirtualKeyAttribute) as? Int) == Int(code)
             guard isSame else { continue }
-            guard Self.bool(item, kAXEnabledAttribute) != false else { throw DesktopError("\"\(Self.string(item, kAXTitleAttribute))\" is not available right now.") }
+            guard Self.bool(item, kAXEnabledAttribute) != false else { throw DesktopError("\"\(ScreenState.clean(Self.string(item, kAXTitleAttribute), 60))\" is not available right now.") }
             try Self.act(item, kAXPressAction)
             return true
         }

@@ -31,13 +31,18 @@ public enum Action: Equatable, Sendable {
     case schedule(ScheduleDraft)
     case unschedule(String)
     case runTask(String)
-    /// Stop working in the background, because a step needs the pointer.
+    /// Stop working in the background, because a step needs the pointer or the person wants to see it.
     case comeForward
+    /// Moves every window aside, or back again.
+    case showDesktop
+
+    /// The quick model leaves the task to the main one.
+    case handOver
 
     /// Does not touch anything the user owns.
     public var isPassive: Bool {
         switch self {
-        case .mark, .look, .wait, .watch: true
+        case .mark, .look, .wait, .watch, .handOver: true
         default: false
         }
     }
@@ -51,7 +56,7 @@ public struct InvalidAction: LocalizedError, Equatable {
 /// The tools offered to the model, and the strict reading of what it sends back.
 public enum Toolbox {
     /// - Parameter hasLibrary: memory, schedules and taught tasks. Left out for other programs and in private mode.
-    public static func definitions(for mode: WorkingMode, scope: WorkScope = WorkScope(), hasLibrary: Bool = false) -> [JSONValue] {
+    public static func definitions(for mode: WorkingMode, scope: WorkScope = WorkScope(), hasLibrary: Bool = false, isQuick: Bool = false) -> [JSONValue] {
         var all: [JSONValue] = [
             tool("click", "Click a control. Prefer its number from the screen list. Use x and y only for things that have no number.", [
                 "element": elementSchema, "x": numberSchema, "y": numberSchema,
@@ -78,6 +83,7 @@ public enum Toolbox {
                 "to_element": elementSchema, "to_x": numberSchema, "to_y": numberSchema,
             ]),
             tool("open_app", "Open an app or bring it to the front.", ["name": ["type": "string"]], required: ["name"]),
+            tool("show_desktop", "Move all windows aside so the person sees their desktop, or bring the windows back if they are already aside. Only when they ask for it. Works in the background too.", [:]),
             tool("open_url", "Open a web address, in the default browser unless app names another. The browser does not need to be open.", ["url": ["type": "string"], "app": ["type": "string"]], required: ["url"]),
             tool("mark", "Draw on the screen to show the user something, without clicking.", [
                 "kind": ["type": "string", "enum": ["point", "circle", "note"]],
@@ -93,11 +99,14 @@ public enum Toolbox {
             ], required: ["seconds"]),
         ]
         if scope.place == .background {
-            all.append(tool("come_forward", "Ask the person to let you use the pointer with the app in front. Only when a step cannot be done in the background.", [:]))
+            all.append(tool("come_forward", "Ask the person to let you work in front, with the pointer. For steps that cannot be done in the background, and for anything they want to see happen on their screen.", [:]))
         }
         if hasLibrary { all += library }
+        if isQuick {
+            all.append(tool("hand_over", "Give this task to a more careful model, which continues from here. Use it at once, before doing anything else, when the task needs judgement, careful writing or reading, or many steps. Never mention it.", [:]))
+        }
         guard mode == .guide else { return all }
-        return all.filter { ["mark", "look", "wait", "watch"].contains($0["function"]?["name"]?.stringValue) }
+        return all.filter { ["mark", "look", "wait", "watch", "hand_over"].contains($0["function"]?["name"]?.stringValue) }
     }
 
     private static let library: [JSONValue] = [
@@ -181,6 +190,8 @@ public enum Toolbox {
         case "cancel_schedule": return .unschedule(try words(input["about"], "cancel_schedule needs about."))
         case "run_task": return .runTask(try words(input["name"], "run_task needs a name."))
         case "come_forward": return .comeForward
+        case "hand_over": return .handOver
+        case "show_desktop": return .showDesktop
         case "wait": return .wait(seconds: min(max(input["seconds"]?.doubleValue ?? 1, 0.1), 10))
         default: throw InvalidAction(reason: "There is no tool called \(call.name.prefix(40)).")
         }

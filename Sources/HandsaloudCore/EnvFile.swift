@@ -19,7 +19,13 @@ public struct EnvFile: Equatable, Sendable {
     }
 
     public init(contentsOf url: URL) throws {
-        self.init(parsing: try String(contentsOf: url, encoding: .utf8))
+        self.init(parsing: try Self.text(of: url))
+    }
+
+    /// Older editors save other encodings. One strange letter in a comment must not hide every setting.
+    private static func text(of url: URL) throws -> String {
+        let data = try Data(contentsOf: url)
+        return String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? ""
     }
 
     static func parse(line rawLine: String) -> (String, String)? {
@@ -62,18 +68,19 @@ public struct EnvFile: Equatable, Sendable {
     }
 
     /// Writes one setting, readable by the current user only.
-    public static func write(_ key: String, value: String, to url: URL) throws {
-        let existing = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+    ///
+    /// Written beside the old file and then swapped in, so a crash or a full disk never costs you the key.
+    public static func write(_ key: String, value: String, to link: URL) throws {
+        let url = link.resolvingSymlinksInPath()
         let manager = FileManager.default
+        // A file that is there but cannot be read must not be replaced.
+        let existing = manager.fileExists(atPath: url.path) ? try text(of: url) : ""
         try manager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        // Create with tight permissions first, so the key is never briefly world-readable.
-        if !manager.fileExists(atPath: url.path) {
-            manager.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        let draft = url.deletingLastPathComponent().appending(path: ".\(url.lastPathComponent).\(UUID().uuidString)")
+        guard manager.createFile(atPath: draft.path, contents: Data(setting(key, to: value, in: existing).utf8), attributes: [.posixPermissions: 0o600]),
+              rename(draft.path, url.path) == 0 else {
+            try? manager.removeItem(at: draft)
+            throw CocoaError(.fileWriteUnknown)
         }
-        try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-        let handle = try FileHandle(forWritingTo: url)
-        defer { try? handle.close() }
-        try handle.truncate(atOffset: 0)
-        try handle.write(contentsOf: Data(setting(key, to: value, in: existing).utf8))
     }
 }

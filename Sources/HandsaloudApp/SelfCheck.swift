@@ -18,6 +18,7 @@ import HandsaloudMac
         await screen(id, folder)
         await tools()
         await schedules()
+        await orb()
         stage.terminate()
         print(failures == 0 ? "All checks passed" : "\(failures) checks failed")
         exit(failures == 0 ? 0 : 1)
@@ -108,6 +109,32 @@ import HandsaloudMac
         check("schedule: keeps the result", await wait(20) { model.librarian.library.schedules.items.contains { $0.id == item.id && !$0.lastResult.isEmpty } },
               model.librarian.library.schedules.items.first?.lastResult ?? "")
         check("files: only you can read them", permissions(model.loader.libraryFolder.appending(path: "schedules.json")) == 0o600)
+    }
+
+    /// Where the orb is while you talk to it.
+    private static func orb() async {
+        guard Notch.current != nil else { print("skip  orb: this Mac has no notch"); return }
+        let model = AppModel(), notch = ["HANDSALOUD_SLEEP_PLACE": "notch"]
+        model.stage(.resting, subtitles: false, settings: notch)
+        let orb = OrbPanelController(model: model) {}
+        orb.show()
+        let bed = orb.center
+        for phase in [Phase.listening, .thinking, .acting, .speaking] {
+            model.stage(phase, subtitles: false, settings: notch)
+            try? await Task.sleep(for: .milliseconds(200))
+            check("orb: stays in the notch while \(phase.rawValue)", orb.center == bed && !orb.layout.isIdle(model))
+        }
+        model.stage(.asking, approval: ApprovalRequest(title: "Check", reason: "Only a check."), subtitles: false, settings: notch)
+        check("orb: comes out to ask", await wait { orb.center != bed && orb.layout.showsCard(model) })
+        model.stage(.thinking, subtitles: false, settings: notch)
+        check("orb: goes back after the answer", await wait(8) { orb.center == bed })
+        model.stage(.listening, subtitles: true, settings: notch)
+        check("orb: comes out for subtitles", await wait { orb.center != bed })
+        model.stage(.resting, subtitles: false, settings: notch)
+        _ = await wait(8) { orb.center == bed }
+        model.stage(.listening, subtitles: false)
+        check("orb: floating, it still comes to the middle", await wait { orb.center != bed && !orb.layout.isAsleep })
+        orb.hide()
     }
 
     private static func permissions(_ file: URL) -> Int { ((try? FileManager.default.attributesOfItem(atPath: file.path))?[.posixPermissions] as? Int) ?? 0 }

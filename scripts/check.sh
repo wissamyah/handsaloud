@@ -1,6 +1,6 @@
 #!/bin/bash
-# Tries what unit tests cannot reach: screen capture, private mode, the live view, schedules and
-# the connection for other AI tools. Uses a practice window, a stand-in model and throwaway settings.
+# Tries what unit tests cannot reach: screen capture, private mode, the live view, schedules, the
+# connection for other AI tools and the place of the orb. Uses a practice window, a stand-in model and throwaway settings.
 # Your terminal needs the Screen Recording permission. Nothing is clicked, and nothing leaves this Mac.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -33,6 +33,6 @@ pids+=($!)
 HANDSALOUD_ENV_FILE="$out/check.env" .build/debug/Handsaloud --check "$app" "$out" 2> "$out/errors.txt" &
 check=$!
 pids+=("$check")
-(sleep 75; kill "$check" 2>/dev/null) &
+(sleep 110; kill "$check" 2>/dev/null) &
 pids+=($!)
 wait "$check"

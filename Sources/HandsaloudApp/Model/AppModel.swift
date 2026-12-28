@@ -152,6 +152,9 @@ struct Activity: Identifiable, Equatable {
     @ObservationIgnored private var conversation = Conversation.none
     @ObservationIgnored private var isRequestOverheard = false
     @ObservationIgnored private var microphoneTries = 0
+    @ObservationIgnored private var microphoneRetry: Task<Void, Never>?
+    /// Listening for the answer to a question it asked outside a conversation.
+    @ObservationIgnored private var expectsAnswer = false
     @ObservationIgnored private var lessonTimeout: Task<Void, Never>?
 
     init(loader: ConfigurationLoader = ConfigurationLoader()) {
@@ -173,8 +176,10 @@ struct Activity: Identifiable, Equatable {
             guard let self, isSpeaking else { return false }
             return configuration.wakePhrase.request(in: voice.spoken) != nil
         }
-        // While it works, only its name or "stop" gets through, or a question it has just asked.
-        ears.allowsInterruption = { [weak self] in self.map { !$0.isBusy || $0.approval != nil } ?? false }
+        // While it works or says goodbye, only its name or "stop" gets through, or a question it has just asked.
+        ears.allowsInterruption = { [weak self] in self.map { (!$0.isBusy && !$0.isLeaving) || $0.approval != nil } ?? false }
+        ears.expectsToSpeak = { [weak self] in self.map { $0.isConversing && $0.configuration.canBeInterrupted && $0.configuration.voice != .off } ?? false }
+        ears.pause = { [weak self] in self?.pause(after: $0) ?? TurnTiming.pause }
         ears.onStop = { [weak self] in
             guard let self else { return }
             isStandingBy = false
@@ -231,7 +236,7 @@ struct Activity: Identifiable, Equatable {
         Task {
             appNames = await AppFinder.shared.names()
             // Start waiting again, now knowing the names of the apps.
-            if ears.isStandingBy, lesson == nil { ears.cancel(); standBy() }
+            if ears.isStandingBy, lesson == nil { ears.rest(); standBy() }
         }
         // Nobody should be able to use a locked Mac by talking to it.
         for (name, locked) in [("com.apple.screenIsLocked", true), ("com.apple.screenIsUnlocked", false)] {
@@ -262,7 +267,7 @@ struct Activity: Identifiable, Equatable {
         let isOpen = isWaiting
         let isPrivate = SpeechInput.isPrivate(locale: configuration.locale)
         guard canListen, isOpen || configuration.wakesByVoice || (isConversing && isPrivate) else {
-            if ears.isStandingBy { ears.cancel() }
+            ears.cancel()
             isStandingBy = false
             return
         }
@@ -276,13 +281,17 @@ struct Activity: Identifiable, Equatable {
             isStandingBy = !isOpen
             wakeProblem = ""
             microphoneTries = 0
+            microphoneRetry?.cancel()
         } catch {
             isStandingBy = false
             wakeProblem = error.localizedDescription
-            // A microphone can take a moment to come back after sleep or unplugging.
-            guard microphoneTries < 5 else { return }
+            // A microphone can take a moment to come back after sleep or unplugging, or a whole afternoon.
             microphoneTries += 1
-            Task { try? await Task.sleep(for: .seconds(3)); standBy() }
+            microphoneRetry?.cancel()
+            microphoneRetry = Task {
+                try? await Task.sleep(for: .seconds(microphoneTries <= 5 ? 3 : 30))
+                if !Task.isCancelled { standBy() }
+            }
         }
     }
 
@@ -388,6 +397,8 @@ struct Activity: Identifiable, Equatable {
         problem = ""
         heard = ""
         guard !isBusy else { return }
+        // Talking to it starts a conversation, also when the last request was typed.
+        if !isConversing, approval == nil, teaching == nil { beginConversation() }
         reload()
         reply = ""
         step = ""
@@ -474,6 +485,7 @@ struct Activity: Identifiable, Equatable {
         }
         isStandingBy = false
         reopened = false
+        expectsAnswer = false
         problem = ""
         heard = ""
         if !isBusy { reply = ""; step = ""; onClearMarks() }
@@ -515,10 +527,20 @@ struct Activity: Identifiable, Equatable {
         }
         // A yes has to be said after the question, so that no echo can ever approve anything.
         if approval != nil, ears.wasInterruption, SpokenAnswer(text) == .yes { listen(); return }
+        // "Okay" may be meant for a colleague, when the question came up by itself.
+        if approval != nil, let job, job.source != .person, SpokenAnswer.isCasual(text) { listen(); return }
         heard = text
+        if expectsAnswer, approval == nil { beginConversation() }
         conversation = !isConversing ? .none : ears.isAddressed && !reopened ? .addressed : .overheard
         submit(text)
         conversation = .none
+    }
+
+    /// A command that is complete needs no waiting, and an unfinished sentence gets more time.
+    private func pause(after text: String) -> Duration {
+        if approval != nil, SpokenAnswer(text) != nil { return TurnTiming.quick }
+        let isCommand = teaching == nil && InstantCommand.parse(text, names: configuration.wakePhrase.names) { [appNames] in appNames.contains($0) } != nil
+        return TurnTiming.pause(after: text, isCommand: isCommand)
     }
 
     // MARK: Requests
@@ -585,16 +607,27 @@ struct Activity: Identifiable, Equatable {
             approve: { [weak self] in await self?.ask($0) ?? false }, onEvent: { sender.yield($0) }
         )
         self.agent = agent
+        // Shown at once, before the first look at the screen.
+        isThinking = true
+        isActing = false
         let base = spent
         if prepared?.scope != scope { dropPrepared() }
         let before = loose, early = prepared?.task
         task = Task { [weak self] in
             // The limits of this task must be the last ones that are set.
-            await before?.value
-            _ = await early?.value
+            // Something stuck must not hold up everything after it.
+            let isFree = (try? await limited(.seconds(3), or: "") { () async -> Void in await before?.value; _ = await early?.value }) != nil
+            guard !Task.isCancelled else { return }
+            guard isFree else { self?.startOver(request, scope: scope, job: job, work); return }
             // Something that starts by itself in the background must not move your windows.
             if job.source == .person || scope.place == .front { await self?.returnToPreviousApp() }
-            let listener = Task { @MainActor [weak self] in for await event in events { self?.show(event, base: base) } }
+            let listener = Task { @MainActor [weak self] in
+                for await event in events {
+                    // After you stopped it, only what it cost still counts.
+                    if case .usage = event {} else if self?.agent !== agent { continue }
+                    self?.show(event, base: base)
+                }
+            }
             let outcome = await work(agent)
             sender.finish()
             await listener.value
@@ -603,6 +636,17 @@ struct Activity: Identifiable, Equatable {
         }
         // From here on only its name interrupts the work.
         standBy()
+    }
+
+    /// The same request with fresh eyes and hands, after the old ones got stuck.
+    private func startOver(_ request: String, scope: WorkScope, job: Job, _ work: @escaping @MainActor (Agent) async -> Outcome) {
+        Self.log.error("The last request did not let go of the screen, so it was left behind.")
+        let wasOverheard = isRequestOverheard
+        loose = nil
+        prepared = nil
+        needsNewDesktop = true
+        run(request, scope: scope, job: job, work)
+        isRequestOverheard = wasOverheard
     }
 
     private func finish(_ request: String, _ outcome: Outcome) {
@@ -715,7 +759,7 @@ struct Activity: Identifiable, Equatable {
         defer { patience?.cancel() }
         silentTries = 0
         // What was said before the question cannot be the answer to it.
-        ears.cancel()
+        ears.rest()
         isListening = false
         isStandingBy = false
         if let point = request.point { onReach(point) }
@@ -735,7 +779,7 @@ struct Activity: Identifiable, Equatable {
         guard let answer else { return }
         self.answer = nil
         approval = nil
-        if isListening { ears.cancel(); isListening = false }
+        if isListening { ears.rest(); isListening = false }
         standBy()
         voice.stop()
         answer.resume(returning: allowed)
@@ -745,23 +789,24 @@ struct Activity: Identifiable, Equatable {
         isSpeaking = false
         guard !isListening else { return }
         if isLeaving { isLeaving = false; reply = "" }
-        if isConversing, approval == nil {
+        // Leave the microphone open when a question was asked.
+        let asked = reply.trimmingCharacters(in: .whitespacesAndNewlines).last.map { "?؟".contains($0) } ?? false
+        guard approval != nil || (!isConversing && !isBusy && asked && problem.isEmpty) else {
             Task {
                 // Lets the last word fade, so it does not answer itself.
                 try? await Task.sleep(for: .milliseconds(250))
+                // Listening for interruptions ends here. Outside a conversation only its name counts again.
                 standBy()
             }
             return
         }
-        // Leave the microphone open when a question was asked.
-        let asked = reply.trimmingCharacters(in: .whitespacesAndNewlines).last.map { "?؟".contains($0) } ?? false
-        guard approval != nil || (!isBusy && asked && problem.isEmpty) else { return }
         let question = approval
         Task {
             // The same pause as above, so its last words are never taken for an answer.
             try? await Task.sleep(for: .milliseconds(250))
             guard !isListening, !isSpeaking, approval == question, question != nil || !isBusy else { return }
             listen()
+            expectsAnswer = isListening && question == nil
         }
     }
 
@@ -776,7 +821,7 @@ struct Activity: Identifiable, Equatable {
         decide(false)
         conclude(.stopped)
         stopTeaching()
-        ears.cancel()
+        ears.rest()
         isStandingBy = false
         voice.stop()
         dropPrepared()
@@ -857,6 +902,8 @@ struct Activity: Identifiable, Equatable {
     }
 
     func reload() {
+        // Falling back to the defaults could leave private mode without a word.
+        guard loader.isReadable else { problem = "The settings file cannot be read, so nothing was changed."; return }
         let fresh = loader.load()
         guard fresh != configuration else { return }
         let changesPrivacy = fresh.privateApp != configuration.privateApp, changesVision = fresh.vision != configuration.vision

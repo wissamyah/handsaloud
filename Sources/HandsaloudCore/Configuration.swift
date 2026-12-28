@@ -39,13 +39,18 @@ public struct ModelPreset: Identifiable, Hashable, Sendable {
     public let id: String
     public let name: String
     public let note: String
+    /// The least thinking it accepts, for when it is the quick model.
+    public var leastEffort = "none"
+
+    /// Fast and cheap, for the first steps of a task.
+    public static let quick = "anthropic/claude-haiku-5.5"
 
     public static let all: [ModelPreset] = [
         .init(id: "openai/gpt-6.1-terra", name: "GPT-6.1 Terra", note: "Balanced. The default."),
         .init(id: "anthropic/claude-haiku-5.5", name: "Claude Haiku 5.5", note: "Lowest cost, for simple tasks."),
         .init(id: "anthropic/claude-sonnet-5.6", name: "Claude Sonnet 5.6", note: "More careful on long tasks."),
         .init(id: "anthropic/claude-opus-5.6", name: "Claude Opus 5.6", note: "For the hardest tasks. Costs more."),
-        .init(id: "google/gemini-3.8-flash", name: "Gemini 3.8 Flash", note: "Quick, with strong vision."),
+        .init(id: "google/gemini-3.8-flash", name: "Gemini 3.8 Flash", note: "Quick, with strong vision.", leastEffort: "low"),
     ]
 }
 
@@ -77,6 +82,10 @@ public struct Configuration: Equatable, Sendable {
     public var baseURL = URL(string: "https://openrouter.ai/api/v1")!
     public var model = "openai/gpt-6.1-terra"
     public var fallbackModels: [String] = []
+    /// Starts every task, and hands over to `model` when it gets hard. Empty means `model` does everything.
+    public var quickModel = ""
+    /// Unknown models may refuse to work without thinking.
+    var quickEffort: String { ModelPreset.all.first { $0.id == quickModel }?.leastEffort ?? "low" }
     public var reasoningEffort = "low"
     /// Served first by providers that offer it, for about twice the price.
     public var usesPriority = false
@@ -152,6 +161,7 @@ public struct Configuration: Equatable, Sendable {
         model = text("HANDSALOUD_MODEL") ?? model
         fallbackModels = (text("HANDSALOUD_FALLBACK_MODELS") ?? "")
             .split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        quickModel = text("HANDSALOUD_QUICK_MODEL") ?? quickModel
         reasoningEffort = text("HANDSALOUD_REASONING") ?? reasoningEffort
         usesPriority = flag("HANDSALOUD_PRIORITY", usesPriority)
         mode = text("HANDSALOUD_MODE").flatMap(WorkingMode.init) ?? mode
@@ -231,6 +241,9 @@ public struct ConfigurationLoader: Sendable {
         }
         return manager.fileExists(atPath: defaultFile.path) ? defaultFile : nil
     }
+
+    /// False when there is a settings file that cannot be read. Then what is in use must stay in use.
+    public var isReadable: Bool { file.map { !FileManager.default.fileExists(atPath: $0.path) || (try? EnvFile(contentsOf: $0)) != nil } ?? true }
 
     public func load() -> Configuration {
         var values = file.flatMap { try? EnvFile(contentsOf: $0) }?.values ?? [:]

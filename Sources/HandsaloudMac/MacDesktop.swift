@@ -137,9 +137,18 @@ public final class MacDesktop: Desktop {
             try await open(url, in: name)
             // A page shows nothing at first, which would look finished.
             try await Task.sleep(for: .milliseconds(450))
+        case .showDesktop:
+            // What the F11 key does, also when that key is set to something else.
+            let settings = NSWorkspace.OpenConfiguration()
+            settings.arguments = ["1"]
+            settings.activates = false
+            settings.createsNewApplicationInstance = true
+            do { _ = try await Self.launch(URL(filePath: "/System/Applications/Mission Control.app"), settings) }
+            catch { throw DesktopError("The desktop could not be shown.") }
         case .comeForward:
-            guard let app = place.value.app.flatMap({ NSRunningApplication(processIdentifier: $0) }), let url = app.bundleURL else { throw DesktopError("The app has closed.") }
             place.change { $0.scope.place = .front }
+            // Without an app, for example when only the desktop is open, there is nothing to bring along.
+            guard let app = place.value.app.flatMap({ NSRunningApplication(processIdentifier: $0) }), let url = app.bundleURL else { return }
             _ = try await open(url, name: app.localizedName ?? "The app")
         default:
             guard Permission.accessibility.isGranted else {
@@ -152,7 +161,7 @@ public final class MacDesktop: Desktop {
             case .type(let text): try await input.type(text)
             case .press(let chord, let times): try await input.press(chord, times: times)
             case .scroll(let direction, let amount, let point): try await input.scroll(direction, amount: amount, at: point)
-            case .menu, .openApp, .openURL, .comeForward: break
+            case .menu, .openApp, .openURL, .comeForward, .showDesktop: break
             }
         }
     }
@@ -183,12 +192,19 @@ public final class MacDesktop: Desktop {
         }
     }
 
+    /// An app that hangs while it starts must not hang the request too.
+    private static func launch(_ url: URL, _ settings: NSWorkspace.OpenConfiguration) async throws -> NSRunningApplication {
+        let carried = Carried(settings)
+        return try await limited(.seconds(20), or: "The app did not open.") { try await NSWorkspace.shared.openApplication(at: url, configuration: carried.value) }
+    }
+
     private func open(_ url: URL, name: String) async throws -> NSRunningApplication {
         let front = NSWorkspace.shared.frontmostApplication
         let settings = NSWorkspace.OpenConfiguration()
         settings.activates = !isBehind
         let app: NSRunningApplication
-        do { app = try await NSWorkspace.shared.openApplication(at: url, configuration: settings) }
+        do { app = try await Self.launch(url, settings) }
+        catch is CancellationError { throw CancellationError() }
         catch { throw DesktopError("\(name) could not be opened.") }
         try await arrive(app, front: front)
         return app
@@ -211,9 +227,13 @@ public final class MacDesktop: Desktop {
         }
         let app: NSRunningApplication
         do {
-            app = if let browser { try await NSWorkspace.shared.open([url], withApplicationAt: browser, configuration: settings) }
-            else { try await NSWorkspace.shared.open(url, configuration: settings) }
-        } catch { throw DesktopError("That address could not be opened\(name.map { " in \($0)" } ?? "").") }
+            let carried = Carried(settings), chosen = browser
+            app = try await limited(.seconds(20), or: "The browser did not open.") {
+                if let chosen { try await NSWorkspace.shared.open([url], withApplicationAt: chosen, configuration: carried.value) }
+                else { try await NSWorkspace.shared.open(url, configuration: carried.value) }
+            }
+        } catch is CancellationError { throw CancellationError() }
+        catch { throw DesktopError("That address could not be opened\(name.map { " in \($0)" } ?? "").") }
         try await arrive(app, front: front)
         if isBehind { await bind(app) }
     }
@@ -227,7 +247,7 @@ public final class MacDesktop: Desktop {
                 if app.isActive, let front, front != app, let url = front.bundleURL {
                     let settings = NSWorkspace.OpenConfiguration()
                     settings.activates = true
-                    _ = try? await NSWorkspace.shared.openApplication(at: url, configuration: settings)
+                    _ = try? await Self.launch(url, settings)
                 }
                 if app.isFinishedLaunching, await reader.hasWindow() { return }
             } else if NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier, app.isFinishedLaunching { return }

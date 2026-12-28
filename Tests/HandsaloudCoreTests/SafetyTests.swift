@@ -3,8 +3,10 @@ import Testing
 @testable import HandsaloudCore
 
 private func live(_ label: String, role: String = "button", app: String = "Notes", bundle: String = "com.apple.Notes",
-                  window: String = "", secure: Bool = false, own: Bool = false) -> LiveTarget {
-    LiveTarget(point: .init(x: 1, y: 1), label: label, role: role, appName: app, bundleID: bundle, windowTitle: window, isSecure: secure, isOwn: own)
+                  window: String = "", value: String = "", standard: String = "", secure: Bool = false, own: Bool = false) -> LiveTarget {
+    var target = LiveTarget(point: .init(x: 1, y: 1), label: label, role: role, value: value, appName: app, bundleID: bundle, windowTitle: window, isSecure: secure, isOwn: own)
+    target.defaultButton = standard
+    return target
 }
 
 private extension Verdict {
@@ -55,6 +57,67 @@ private extension Verdict {
         for keys in ["up", "ctrl+m", "ctrl+j", "l", "cmd+v", "space", "tab"] { #expect(gate.verdict(for: press(keys), target: terminal).asks, "\(keys)") }
         for keys in ["left", "page_down", "escape"] { #expect(gate.verdict(for: press(keys), target: terminal) == .allow, "\(keys)") }
         #expect(gate.verdict(for: .menu(path: ["Edit", "Paste"]), target: terminal).asks)
+    }
+
+    @Test func clicksInATerminalAskToo() {
+        for label in ["Paste", "Run"] { #expect(gate.verdict(for: click, target: live(label, app: "Script Editor", bundle: "com.apple.ScriptEditor2")).asks) }
+        #expect(gate.verdict(for: click, target: live("", role: "text area", app: "Terminal", bundle: "com.apple.Terminal")) == .allow)
+    }
+
+    @Test func theTerminalOfACodeEditorIsATerminal() {
+        let pane = live("Terminal 1, zsh", role: "text field", app: "Code", bundle: "com.microsoft.VSCode")
+        #expect(gate.verdict(for: .type(text: "rm -r x", into: nil, submit: true), target: pane).asks)
+        #expect(gate.verdict(for: press("return"), target: pane).asks)
+        #expect(gate.verdict(for: .type(text: "let x = 1", into: nil, submit: false), target: live("main.swift", role: "text area", app: "Code", bundle: "com.microsoft.VSCode")) == .allow)
+        // Where a plane leaves from.
+        #expect(gate.verdict(for: .type(text: "2", into: nil, submit: false), target: live("Terminal", role: "text field", app: "Safari", bundle: "com.apple.Safari")) == .allow)
+    }
+
+    @Test func theAddressBarHasTheSameLimitsAsOpeningAnAddress() {
+        func enter(_ text: String, in label: String = "Address and search bar", value: String = "") -> Verdict {
+            gate.verdict(for: text.isEmpty ? press("return") : .type(text: text, into: nil, submit: true), target: live(label, role: "text field", app: "Chrome", bundle: "com.google.Chrome", value: value))
+        }
+        for text in ["weather in Paris", "https://example.com", "localhost:3000", "note: buy milk", "example.com/a?b=c"] { #expect(enter(text) == .allow, "\(text)") }
+        for text in ["javascript:alert(1)", "data:text/html,x", "https://evil.example/?q=" + String(repeating: "x", count: 250)] {
+            #expect(enter(text).asks, "\(text)")
+            #expect(enter("", value: text).asks, "\(text)")
+        }
+        // Return in these submits a form.
+        for label in ["Email address", "Street address", "Location"] { #expect(enter("x", in: label).asks, "\(label)") }
+    }
+
+    @Test func webAppsAndMessageFieldsAskBeforeSending() {
+        let submit = Action.type(text: "hello", into: nil, submit: true)
+        for bundle in ["com.google.Chrome.app.abcdef", "com.apple.Safari.WebApp.1234", "com.apple.SafariTechnologyPreview"] {
+            #expect(gate.verdict(for: submit, target: live("Type here", role: "text area", app: "WhatsApp", bundle: bundle)).asks, "\(bundle)")
+        }
+        #expect(gate.verdict(for: submit, target: live("Write a reply", role: "text area", app: "Forum", bundle: "org.example.forum")).asks)
+    }
+
+    @Test func keysCountAsClicksOutsideText() {
+        let settings = live("FileVault", role: "switch", app: "System Settings", bundle: "com.apple.systempreferences", window: "Privacy & Security")
+        #expect(gate.verdict(for: press("space"), target: settings).asks)
+        #expect(gate.verdict(for: press("space"), target: live("I agree to the terms", role: "checkbox")).asks)
+        #expect(gate.verdict(for: press("space"), target: live("Send a note", role: "text area")) == .allow)
+        for pane in ["Full Disk Access", "Accessibility", "Input Monitoring", "Screen & System Audio Recording", "Microphone"] {
+            #expect(gate.verdict(for: click, target: live("Handsaloud", role: "switch", app: "System Settings", bundle: "com.apple.systempreferences", window: pane)).asks, "\(pane)")
+        }
+    }
+
+    @Test func deletingWithTheKeyboardAsks() {
+        #expect(gate.verdict(for: press("delete"), target: live("", role: "list", app: "Contacts", bundle: "com.apple.AddressBook")).asks)
+        #expect(gate.verdict(for: press("delete"), target: live("", role: "text area")) == .allow)
+        #expect(gate.verdict(for: press("delete"), target: live("", role: "cell", app: "Numbers", bundle: "com.apple.iWork.Numbers")) == .allow)
+        // The highlighted button is what Return presses, wherever the cursor is.
+        #expect(gate.verdict(for: press("return"), target: live("", role: "list", standard: "Delete")).asks)
+        #expect(gate.verdict(for: press("return"), target: live("", role: "text field", standard: "Save")) == .allow)
+        #expect(gate.verdict(for: press("return"), target: live("", role: "text area", standard: "Send")) == .allow)
+    }
+
+    @Test func passwordAppsAreKnownByNameAndIdentifier() {
+        #expect(SafetyGate.isProtected(bundleID: "com.apple.Passwords"))
+        #expect(SafetyGate.isProtected(name: "Proton Pass"))
+        #expect(!SafetyGate.isProtected(bundleID: "com.apple.Notes", name: "Notes"))
     }
 
     @Test func privateModeKeepsSystemShortcutsOut() {

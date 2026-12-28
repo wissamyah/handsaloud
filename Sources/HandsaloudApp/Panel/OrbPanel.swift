@@ -9,7 +9,7 @@ import SwiftUI
     var isFlipped = false
     var aim = SIMD2<Float>.zero
     var isHovering = false
-    /// Small and dim at the top of the screen until you call it.
+    /// Small, in its resting place. In the notch it can still be listening or working.
     var isAsleep = true
     /// Asleep beside the camera instead of floating.
     var isInNotch = false
@@ -19,6 +19,8 @@ import SwiftUI
     func showsCard(_ model: AppModel) -> Bool {
         !isAsleep && (model.configuration.needsText || isHovering || model.isTyping || model.approval != nil || model.teaching != nil || model.phase == .failed)
     }
+    /// Nothing is going on. In the notch its colour says otherwise.
+    func isIdle(_ model: AppModel) -> Bool { isAsleep && (!isInNotch || [.resting, .failed].contains(model.phase)) }
     static let orb: CGFloat = 300
     static let size = CGSize(width: 372, height: 640)
 }
@@ -65,8 +67,12 @@ import SwiftUI
         watchActivity()
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.layout.isAsleep else { return }
-                self.rest(on: NSScreen.main, animated: false)
+                guard let self else { return }
+                if self.layout.isAsleep { self.rest(on: NSScreen.main, animated: false); return }
+                // Its screen may be gone.
+                let isOnScreen = NSScreen.screens.contains { $0.frame.contains(self.center) }
+                let main = NSScreen.main?.visibleFrame ?? .zero
+                self.place(center: isOnScreen ? self.center : CGPoint(x: main.midX, y: main.midY + 90), animated: false)
             }
         }
     }
@@ -133,7 +139,7 @@ import SwiftUI
 
     private func watchActivity() {
         withObservationTracking {
-            _ = (model.phase, model.isBusy, model.workPlace, model.teaching == nil, model.isConversing, model.isTyping, model.reply, model.step, model.problem, layout.isHovering, model.configuration.sleepPlace)
+            _ = (model.phase, model.isBusy, model.workPlace, model.teaching == nil, model.approval == nil, model.isConversing, model.isTyping, model.reply, model.step, model.problem, layout.isHovering, model.configuration.sleepPlace)
         } onChange: { [weak self] in
             Task { @MainActor in
                 self?.settle()
@@ -142,7 +148,7 @@ import SwiftUI
         }
     }
 
-    /// Awake while there is something to do, then asleep once you have had time to read.
+    /// In the middle while there is something to do, then at rest once you have had time to read.
     private func settle() {
         if restingPlace != model.configuration.sleepPlace {
             restingPlace = model.configuration.sleepPlace
@@ -154,11 +160,15 @@ import SwiftUI
         // Work in the background leaves the middle of the screen to you.
         let isOutOfSight = model.isWorkingBehind && !model.isTyping
         behindSince = isOutOfSight ? behindSince ?? .now : nil
+        // If you chose the notch, it leaves only to show you something.
+        let staysInNotch = OrbTiming.staysInNotch(rests: restingPlace, hasNotch: Notch.current != nil, needsText: model.configuration.needsText,
+                                                  isTyping: model.isTyping, isAsking: model.approval != nil, isTeaching: model.teaching != nil)
+        let needsMiddle = isActive && !isOutOfSight && !staysInNotch
         let hasNews = !model.problem.isEmpty && model.problem != lastProblem
         lastProblem = model.problem
-        if (isActive && !isOutOfSight) || hasNews { wake() }
+        if needsMiddle || hasNews { wake() }
         nap?.cancel()
-        guard !layout.isAsleep, !isActive || isOutOfSight, !layout.isHovering, dragOffset == nil else { return }
+        guard !layout.isAsleep, !needsMiddle, !layout.isHovering, dragOffset == nil else { return }
         let words = model.problem.isEmpty ? (model.reply.isEmpty ? model.step : model.reply) : model.problem
         let pause = OrbTiming.wait(words: words.count, workedBehind: behindSince.map { Date.now.timeIntervalSince($0) }, isConversing: model.isConversing)
         nap = Task { [weak self] in
@@ -266,6 +276,8 @@ import SwiftUI
     }
 
     private func updateHover() {
+        // The end of a drag can get lost. Without a pressed button there is none.
+        if dragOffset != nil, NSEvent.pressedMouseButtons == 0 { drag(false) }
         guard dragOffset == nil else { return }
         let pointer = NSEvent.mouseLocation
         let isInside = layout.isInNotch ? Notch.current?.hitArea.contains(pointer) == true : hypot(pointer.x - center.x, pointer.y - center.y) < (layout.isAsleep ? 24 : 92) || (!layout.isAsleep && occupied.contains(pointer))
